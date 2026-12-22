@@ -1,0 +1,6 @@
+{
+  "name": "Dodo studio",
+  "description": "Local-first surgical image generation and segment editing studio with identity-preserving verification and MCP tool control.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
