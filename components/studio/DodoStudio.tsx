@@ -63,6 +63,13 @@ import {
   type AnatomyCritiqueResult,
 } from '@/lib/anatomy-critic';
 import {
+  buildMannequinBlueprintPrompt,
+  buildMannequinGuidedRenderPrompt,
+  detectAngleOrPoseIntent,
+  rankDualJudgeCandidates,
+  userProvidedPoseReference,
+} from '@/lib/pose-mannequin';
+import {
   consumeStudioChatStream,
   createEmptyChatSession,
   loadChatSessionsLocal,
@@ -5005,6 +5012,459 @@ export default function DodoStudio() {
     }
   };
 
+  const executeMannequinMultiAnglePipeline = async (params: {
+    sessionId: string;
+    assistantMsgId: string;
+    prompt: string;
+    model: TextToImageModelId | ImageEditModelId;
+    characterRefUrl: string | null;
+    userMannequinUrl?: string | null;
+    extraReferenceUrls?: string[];
+    candidateCount?: 2 | 3;
+    signal: AbortSignal;
+  }) => {
+    const {
+      sessionId,
+      assistantMsgId,
+      prompt,
+      model: chosenModel,
+      characterRefUrl,
+      userMannequinUrl,
+      extraReferenceUrls = [],
+      candidateCount = 3,
+      signal,
+    } = params;
+    const baselineProj =
+      projectsRef.current.find((p) => p.id === activeProjectIdRef.current) ?? activeProject;
+    const totalCandidates = candidateCount === 2 ? 2 : 3;
+    const shortModel = chosenModel.split('/').pop() ?? chosenModel;
+    const appendThoughtLine = (line: string) => {
+      updateChatMessage(sessionId, assistantMsgId, (m) => ({
+        ...m,
+        thinking: m.thinking ? `${m.thinking.trim()}\n${line}` : line,
+      }));
+    };
+
+    const runDualJudge = async (
+      candidateUrl: string,
+      refsForJudge: string[]
+    ): Promise<{
+      reviewVerdict: ReviewDecisionResult | null;
+      anatomyCritique: AnatomyCritiqueResult | null;
+    }> => {
+      const scaledCandidate = candidateUrl.startsWith('data:image/')
+        ? await downscaleToDataUrl(candidateUrl, 768).catch(() => candidateUrl)
+        : candidateUrl;
+      const scaledCharRef =
+        characterRefUrl && characterRefUrl.startsWith('data:image/')
+          ? await downscaleToDataUrl(characterRefUrl, 640).catch(() => characterRefUrl)
+          : characterRefUrl ?? undefined;
+      const scaledRefs: string[] = [];
+      for (const r of refsForJudge.slice(0, 2)) {
+        scaledRefs.push(
+          r.startsWith('data:image/') ? await downscaleToDataUrl(r, 640).catch(() => r) : r
+        );
+      }
+
+      const [reviewOut, anatomyOut] = await Promise.all([
+        fetch('/api/studio/decide', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mode: 'review',
+            prompt,
+            previousImageUrl: scaledCharRef,
+            newImageUrl: scaledCandidate,
+            isEdit: Boolean(scaledCharRef),
+            iteration: 1,
+            maxIterations: totalCandidates,
+            activeContract: [
+              'Match requested camera angle and pose blueprint strictly.',
+              'Preserve character identity, face, hair, and outfit consistency.',
+              'Maintain exact normal human limb counts with zero extra limbs.',
+            ],
+          }),
+          signal,
+        })
+          .then(async (res) => {
+            const d = (await res.json().catch(() => ({}))) as { verdict?: ReviewDecisionResult };
+            return res.ok ? (d.verdict ?? null) : null;
+          })
+          .catch(() => null),
+        fetch('/api/studio/anatomy-critic', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            candidateImageUrl: scaledCandidate,
+            originalPrompt: prompt,
+            referenceImageUrls: scaledRefs,
+            isEdit: Boolean(scaledCharRef),
+            providerPreference: llmProviderRef.current,
+          }),
+          signal,
+        })
+          .then(async (res) => {
+            const d = (await res.json().catch(() => ({}))) as { critique?: AnatomyCritiqueResult };
+            return res.ok ? (d.critique ?? null) : null;
+          })
+          .catch(() => null),
+      ]);
+
+      return { reviewVerdict: reviewOut, anatomyCritique: anatomyOut };
+    };
+
+    setIsBusy(true);
+    try {
+      // STEP 1: Acquire or generate & verify the 2D anatomical mannequin blueprint
+      let mannequinUrl = userMannequinUrl || null;
+      if (mannequinUrl) {
+        upsertAgentTrace(sessionId, assistantMsgId, 'Mannequin', 'done', 'Using attached pose reference');
+        appendThoughtLine('Step 1: Using your attached pose reference directly as the mannequin blueprint.');
+      } else {
+        setRunningLabel('Creating pose mannequin…');
+        upsertAgentTrace(sessionId, assistantMsgId, 'Mannequin', 'running', 'Drafting 2D anatomical blueprint');
+        const mannequinPrompt = buildMannequinBlueprintPrompt({
+          userRequest: prompt,
+          hasCharacterRef: Boolean(characterRefUrl),
+        });
+        const scaledChar =
+          characterRefUrl && characterRefUrl.startsWith('data:image/')
+            ? await downscaleToDataUrl(characterRefUrl, 768).catch(() => characterRefUrl)
+            : characterRefUrl;
+
+        for (let mAttempt = 1; mAttempt <= 2; mAttempt++) {
+          if (signal.aborted) return;
+          const mRes = await fetch('/api/studio/generate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              prompt:
+                mAttempt === 1
+                  ? mannequinPrompt
+                  : `${mannequinPrompt}\nRETRY FIX: Strictly 2 arms, 2 hands, 2 legs, 2 feet; clean blank oval head with crosshairs only.`,
+              model: chosenModel,
+              mode: scaledChar ? 'image_edit' : 'text_to_image',
+              sourceImageUrl: scaledChar || undefined,
+              referenceImageUrls: scaledChar ? [scaledChar] : [],
+              aspectRatio: baselineProj.aspectRatio,
+              qualityPreset: baselineProj.qualityPreset,
+            }),
+            signal,
+          }).catch(() => null);
+          const mData = (await mRes?.json().catch(() => ({}))) as { imageUrl?: string } | undefined;
+          if (!mRes?.ok || !mData?.imageUrl) break;
+
+          mannequinUrl = mData.imageUrl;
+          // Audit the mannequin blueprint itself so we never waste renders on a broken skeleton
+          const mScaled = mannequinUrl.startsWith('data:image/')
+            ? await downscaleToDataUrl(mannequinUrl, 640).catch(() => mannequinUrl!)
+            : mannequinUrl;
+          const mCheckRes = await fetch('/api/studio/anatomy-critic', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              candidateImageUrl: mScaled,
+              originalPrompt: `Featureless 2D pose mannequin blueprint: ${prompt}`,
+              referenceImageUrls: [],
+              isEdit: false,
+              providerPreference: llmProviderRef.current,
+            }),
+            signal,
+          }).catch(() => null);
+          const mCheck = (await mCheckRes?.json().catch(() => ({}))) as
+            | { critique?: AnatomyCritiqueResult }
+            | undefined;
+          const crit = mCheck?.critique;
+          if (!crit || crit.passed || crit.severity !== 'critical' || mAttempt === 2) {
+            upsertAgentTrace(
+              sessionId,
+              assistantMsgId,
+              'Mannequin',
+              'done',
+              crit && !crit.passed
+                ? `Blueprint ready (attempt ${mAttempt}, note: ${crit.defects[0] ?? 'minor'})`
+                : `Verified blueprint (attempt ${mAttempt})`
+            );
+            appendThoughtLine(
+              `Step 1: Mannequin blueprint created (attempt ${mAttempt}${crit ? ` · ${crit.limbCounts.arms}a/${crit.limbCounts.legs}l` : ''}).`
+            );
+            break;
+          }
+          appendThoughtLine(`Mannequin attempt ${mAttempt} had defect (${crit.defects[0] ?? 'critical'}); regenerating blueprint.`);
+        }
+
+        if (mannequinUrl) {
+          const capturedMannequin = mannequinUrl;
+          updateChatMessage(sessionId, assistantMsgId, (m) => ({
+            ...m,
+            generatedVersions: [
+              ...(m.generatedVersions ?? []),
+              {
+                pass: 0,
+                imageUrl: capturedMannequin,
+                model: 'mannequin-blueprint',
+                prompt: `Pose blueprint: ${prompt}`,
+                reason: '2D pose mannequin blueprint',
+                timestamp: Date.now(),
+              },
+            ],
+          }));
+        }
+      }
+
+      if (signal.aborted) return;
+
+      // STEP 2: Generate 2-3 candidates anchored to BOTH character ref + mannequin blueprint
+      const renderRefs = Array.from(
+        new Set([characterRefUrl, mannequinUrl, ...extraReferenceUrls].filter((u): u is string => Boolean(u)))
+      ).slice(0, 4);
+      const scaledRenderRefs: string[] = [];
+      for (const r of renderRefs) {
+        scaledRenderRefs.push(
+          r.startsWith('data:image/') ? await downscaleToDataUrl(r, 1024).catch(() => r) : r
+        );
+      }
+
+      const renderPrompt = buildMannequinGuidedRenderPrompt({
+        userRequest: prompt,
+        hasCharacterRef: Boolean(characterRefUrl),
+        hasMannequinRef: Boolean(mannequinUrl),
+      });
+
+      const judgedCandidates: Array<{
+        pass: number;
+        imageUrl: string;
+        model: string;
+        reviewVerdict: ReviewDecisionResult | null;
+        anatomyCritique: AnatomyCritiqueResult | null;
+      }> = [];
+
+      for (let i = 1; i <= totalCandidates; i++) {
+        if (signal.aborted) return;
+        setRunningLabel(`Rendering candidate ${i}/${totalCandidates} (${shortModel})…`);
+        upsertAgentTrace(
+          sessionId,
+          assistantMsgId,
+          'Editor',
+          'running',
+          `Candidate ${i}/${totalCandidates} locked to character + mannequin (${shortModel})`
+        );
+        updateChatMessage(sessionId, assistantMsgId, (m) => ({
+          ...m,
+          currentRound: i,
+          maxRounds: totalCandidates,
+          activeStepLabel: `Rendering candidate ${i}/${totalCandidates}`,
+        }));
+
+        const primarySource = scaledRenderRefs[0];
+        const candPrompt =
+          i === 1
+            ? renderPrompt
+            : `${renderPrompt}\nCANDIDATE ${i}: Prioritize cleaner joint connectivity, exact proportions, crisp linework, and natural hands/feet matching the mannequin.`;
+        const genRes = await fetch('/api/studio/generate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            prompt: candPrompt,
+            model: chosenModel,
+            mode: primarySource ? 'image_edit' : 'text_to_image',
+            sourceImageUrl: primarySource || undefined,
+            referenceImageUrls: scaledRenderRefs,
+            aspectRatio: baselineProj.aspectRatio,
+            qualityPreset: baselineProj.qualityPreset,
+          }),
+          signal,
+        }).catch(() => null);
+        const genData = (await genRes?.json().catch(() => ({}))) as { imageUrl?: string; error?: string } | undefined;
+        if (!genRes?.ok || !genData?.imageUrl) {
+          appendThoughtLine(`Candidate ${i} failed: ${genData?.error ?? 'generation error'}`);
+          continue;
+        }
+        const candUrl = genData.imageUrl;
+
+        // STEP 3: Dual Judge in parallel (Gemini Decision 2 + Vision LLM Anatomy Critic)
+        setRunningLabel(`Dual-judging candidate ${i}/${totalCandidates}…`);
+        upsertAgentTrace(
+          sessionId,
+          assistantMsgId,
+          'Dual Judge',
+          'running',
+          `Scoring candidate ${i}/${totalCandidates} (Decision 2 + Anatomy Critic)`
+        );
+        const { reviewVerdict, anatomyCritique } = await runDualJudge(candUrl, renderRefs);
+
+        judgedCandidates.push({
+          pass: i,
+          imageUrl: candUrl,
+          model: shortModel,
+          reviewVerdict,
+          anatomyCritique,
+        });
+
+        const tempRank = rankDualJudgeCandidates(judgedCandidates);
+        const thisScored = tempRank.ranked.find((r) => r.pass === i);
+        if (thisScored) {
+          appendThoughtLine(`Candidate ${i}: ${thisScored.summary}`);
+          updateChatMessage(sessionId, assistantMsgId, (m) => ({
+            ...m,
+            generatedVersions: [
+              ...(m.generatedVersions ?? []),
+              {
+                pass: i,
+                imageUrl: candUrl,
+                model: shortModel,
+                prompt: candPrompt,
+                score: thisScored.consensusScore,
+                issue: thisScored.criticalDefect
+                  ? thisScored.anatomyCritique?.defects[0] ?? 'critical_defect'
+                  : reviewVerdict?.detectedIssue,
+                reason: thisScored.summary,
+                timestamp: Date.now(),
+              },
+            ],
+          }));
+        }
+      }
+
+      if (judgedCandidates.length === 0) {
+        upsertAgentTrace(sessionId, assistantMsgId, 'Dual Judge', 'error', 'No candidates succeeded');
+        updateChatMessage(sessionId, assistantMsgId, (m) => ({
+          ...m,
+          isStreaming: false,
+          finishedAt: Date.now(),
+          activeStepLabel: undefined,
+          error: 'Could not generate any pose candidates. Check your image generation provider balance or CLI.',
+        }));
+        return;
+      }
+
+      // STEP 4: Rank candidates; if even the best has a defect, run 1 surgical in-place repair pass!
+      let ranking = rankDualJudgeCandidates(judgedCandidates);
+      if (ranking.winner?.criticalDefect && ranking.winner.anatomyCritique && !signal.aborted) {
+        const repairPassNum = judgedCandidates.length + 1;
+        const flawedWinner = ranking.winner;
+        setRunningLabel(`Surgical repair on Pass ${flawedWinner.pass}…`);
+        upsertAgentTrace(
+          sessionId,
+          assistantMsgId,
+          'Surgical Repair',
+          'running',
+          `Fixing best candidate (Pass ${flawedWinner.pass}) in-place on ${shortModel}`
+        );
+        const scaledFlawed = flawedWinner.imageUrl.startsWith('data:image/')
+          ? await downscaleToDataUrl(flawedWinner.imageUrl, 1024).catch(() => flawedWinner.imageUrl)
+          : flawedWinner.imageUrl;
+        const repairPrompt = buildSurgicalRepairPrompt({
+          originalGoal: prompt,
+          critique: flawedWinner.anatomyCritique!,
+          hasReferenceImages: renderRefs.length > 0,
+        });
+        const repRes = await fetch('/api/studio/generate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            prompt: repairPrompt,
+            model: chosenModel,
+            mode: 'image_edit',
+            sourceImageUrl: scaledFlawed,
+            referenceImageUrls: Array.from(new Set([scaledFlawed, ...scaledRenderRefs])).slice(0, 4),
+            aspectRatio: baselineProj.aspectRatio,
+            qualityPreset: baselineProj.qualityPreset,
+          }),
+          signal,
+        }).catch(() => null);
+        const repData = (await repRes?.json().catch(() => ({}))) as { imageUrl?: string } | undefined;
+        if (repRes?.ok && repData?.imageUrl) {
+          const repairedUrl = repData.imageUrl;
+          const { reviewVerdict, anatomyCritique } = await runDualJudge(repairedUrl, renderRefs);
+          judgedCandidates.push({
+            pass: repairPassNum,
+            imageUrl: repairedUrl,
+            model: `${shortModel}-repair`,
+            reviewVerdict,
+            anatomyCritique,
+          });
+          ranking = rankDualJudgeCandidates(judgedCandidates);
+          const repScored = ranking.ranked.find((r) => r.pass === repairPassNum);
+          updateChatMessage(sessionId, assistantMsgId, (m) => ({
+            ...m,
+            generatedVersions: [
+              ...(m.generatedVersions ?? []),
+              {
+                pass: repairPassNum,
+                imageUrl: repairedUrl,
+                model: `${shortModel} (repair)`,
+                prompt: repairPrompt,
+                score: repScored?.consensusScore,
+                reason: repScored?.summary,
+                timestamp: Date.now(),
+              },
+            ],
+          }));
+          upsertAgentTrace(
+            sessionId,
+            assistantMsgId,
+            'Surgical Repair',
+            'done',
+            repScored?.criticalDefect ? 'Repair finished with remaining note' : `Fixed cleanly (${repScored?.consensusScore ?? 0}/100)`
+          );
+        }
+      }
+
+      const winner = ranking.winner!;
+      upsertAgentTrace(sessionId, assistantMsgId, 'Dual Judge', 'done', ranking.rationale);
+
+      const baseLayerId = baselineProj.layers[0]?.id ?? `layer_base_${Date.now()}`;
+      commitProjectUpdate(
+        (p) => ({
+          ...p,
+          imageVersionId: `imgver_${Date.now()}`,
+          originalImageDataUrl: p.originalImageDataUrl || winner.imageUrl,
+          currentImageDataUrl: winner.imageUrl,
+          segments: [],
+          layers: [
+            {
+              id: baseLayerId,
+              name: 'Base Canvas',
+              type: 'image',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              fillOpacity: 100,
+              blendMode: 'normal',
+              clippingMask: false,
+              maskEnabled: false,
+              maskInverted: false,
+              maskLinked: true,
+              maskFeather: 0,
+              imageDataUrl: winner.imageUrl,
+              ownerProjectId: baselineProj.id,
+              transform: { x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0, flipX: false, flipY: false },
+            },
+          ],
+        }),
+        `Pose Angle (${shortModel} · ${winner.consensusScore}/100)`,
+        'full_gen',
+        baselineProj.id
+      );
+
+      updateChatMessage(sessionId, assistantMsgId, (m) => ({
+        ...m,
+        isStreaming: false,
+        finishedAt: Date.now(),
+        activeStepLabel: undefined,
+        generatedImageUrl: winner.imageUrl,
+        text: ranking.needsHumanTiebreak
+          ? `${ranking.rationale}\n\nAll candidates are saved above — click **Use** on any version to apply it.`
+          : `Done: **Pass ${winner.pass}** won dual-judge consensus (**${winner.consensusScore}/100** · Decision ${winner.decisionScore} · Anatomy ${winner.anatomyScore}). All ${judgedCandidates.length} candidates${mannequinUrl && !userMannequinUrl ? ' + mannequin blueprint' : ''} are preserved in chat.`,
+      }));
+      showNotice(`Applied Pass ${winner.pass} (${winner.consensusScore}/100 dual-judge consensus).`);
+    } finally {
+      setIsBusy(false);
+      setRunningLabel(null);
+    }
+  };
+
   const handleOrchestratedSend = async (
     rawText: string,
     overrideOpts?: { styleConfirmed?: boolean; originalPrompt?: string; overrideSegmentId?: string }
@@ -5024,6 +5484,95 @@ export default function DodoStudio() {
       }
       if (cmd === 'new') {
         handleNewProject();
+        return;
+      }
+      if (cmd === 'pose') {
+        const ts = nextClientTs();
+        const userMsgId = `u_${ts}`;
+        const assistantMsgId = `a_${ts + 1}`;
+        const sessionId = activeSession.id;
+        setRightTab('chat');
+        setPromptValue('');
+        setPendingChatImages([]);
+
+        if (!args) {
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.id === sessionId
+                ? {
+                    ...s,
+                    updatedAt: Date.now(),
+                    messages: [
+                      ...s.messages,
+                      { id: userMsgId, role: 'user', text: trimmed, timestamp: ts },
+                      {
+                        id: assistantMsgId,
+                        role: 'assistant',
+                        text: 'Usage: `/pose <camera angle or pose description>`\n\nExample: `/pose low rear three-quarter angle catching breath with hands on knees`\n\nAttach 1 character image (auto-generates mannequin) or 2 images (character + your mannequin sketch).',
+                        timestamp: ts + 1,
+                      },
+                    ],
+                  }
+                : s
+            )
+          );
+          return;
+        }
+
+        const charRef =
+          attached[0]?.dataUrl || activeProject.currentImageDataUrl || null;
+        const userPoseRef =
+          attached.length >= 2
+            ? attached[1].dataUrl
+            : userProvidedPoseReference(args, attached.length) && activeProject.currentImageDataUrl
+            ? attached[0].dataUrl
+            : null;
+        const effectiveCharRef =
+          userPoseRef && attached.length === 1 && activeProject.currentImageDataUrl
+            ? activeProject.currentImageDataUrl
+            : charRef;
+
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === sessionId
+              ? {
+                  ...s,
+                  updatedAt: Date.now(),
+                  messages: [
+                    ...s.messages,
+                    {
+                      id: userMsgId,
+                      role: 'user',
+                      text: trimmed,
+                      images: attached.length > 0 ? attached : undefined,
+                      timestamp: ts,
+                    },
+                    {
+                      id: assistantMsgId,
+                      role: 'assistant',
+                      text: '',
+                      isStreaming: true,
+                      startedAt: ts + 1,
+                      activeStepLabel: 'Preparing mannequin blueprint',
+                      timestamp: ts + 1,
+                    },
+                  ],
+                }
+              : s
+          )
+        );
+        const controller = new AbortController();
+        abortRef.current = controller;
+        void executeMannequinMultiAnglePipeline({
+          sessionId,
+          assistantMsgId,
+          prompt: args,
+          model: effectiveCharRef ? imageEditModel : textToImageModel,
+          characterRefUrl: effectiveCharRef,
+          userMannequinUrl: userPoseRef,
+          candidateCount: 3,
+          signal: controller.signal,
+        });
         return;
       }
       if (cmd === 'world') {
@@ -5999,17 +6548,41 @@ export default function DodoStudio() {
         new Set([...allReferenceUrls, ...generatedArtifactUrls])
       ).slice(0, 4);
 
-      await executeGenerationWithQaLoop({
-        sessionId,
-        assistantMsgId,
-        prompt: combinedPrompt,
-        goalPrompt: baseGoal,
-        mode: hasCanvasImage ? 'image_edit' : targetMode,
-        model: hasCanvasImage ? chosenEditModel : targetModel,
-        referenceUrls: mergedRefs,
-        signal: controller.signal,
-        targetSegment: isEditMode ? singleSelectedSeg : null,
-      });
+      if (!singleSelectedSeg && detectAngleOrPoseIntent(baseGoal)) {
+        const hasAttachedPose = userProvidedPoseReference(baseGoal, attached.length);
+        const autoCharRef = hasCanvasImage
+          ? activeProject.currentImageDataUrl
+          : mergedRefs[0] ?? null;
+        const autoMannequinRef =
+          hasAttachedPose && attached.length >= 2
+            ? attached[1].dataUrl
+            : hasAttachedPose && attached.length === 1 && hasCanvasImage
+            ? attached[0].dataUrl
+            : null;
+        await executeMannequinMultiAnglePipeline({
+          sessionId,
+          assistantMsgId,
+          prompt: baseGoal,
+          model: hasCanvasImage ? chosenEditModel : targetModel,
+          characterRefUrl: autoCharRef,
+          userMannequinUrl: autoMannequinRef,
+          extraReferenceUrls: mergedRefs,
+          candidateCount: 2,
+          signal: controller.signal,
+        });
+      } else {
+        await executeGenerationWithQaLoop({
+          sessionId,
+          assistantMsgId,
+          prompt: combinedPrompt,
+          goalPrompt: baseGoal,
+          mode: hasCanvasImage ? 'image_edit' : targetMode,
+          model: hasCanvasImage ? chosenEditModel : targetModel,
+          referenceUrls: mergedRefs,
+          signal: controller.signal,
+          targetSegment: isEditMode ? singleSelectedSeg : null,
+        });
+      }
 
       // Mark remaining pending contract items done if generation succeeded
       updateChatMessage(sessionId, assistantMsgId, (m) => ({

@@ -340,9 +340,11 @@ export interface MultiAgentTraceItem {
     | 'Skill Router'
     | 'Researcher'
     | 'Planner'
+    | 'Mannequin'
     | 'Editor'
     | 'QA Critic'
     | 'Anatomy Critic'
+    | 'Dual Judge'
     | 'Surgical Repair'
     | 'Self-Heal'
     | 'World Model';
