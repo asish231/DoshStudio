@@ -1,0 +1,74 @@
+Dodo Studio Non-Commercial License (No-Anthropic Clause)
+Version 1.0 — Copyright (c) 2026 Asish Kumar Sharma. All rights reserved.
+
+NOTICE: This is NOT an MIT, Apache, BSD, GPL, or OSI-approved open-source license.
+It is a custom, proprietary, source-available Non-Commercial License with explicit
+entity restrictions.
+
+1. GRANT OF LIMITED PERMISSION
+Subject strictly to Sections 2, 3, and 4 below, the copyright holder grants
+individual natural persons, educational institutions, and non-profit researchers
+a limited, revocable, non-exclusive, non-transferable, royalty-free permission to
+view, clone, build, run, study, and modify this Software and its accompanying
+documentation ("Work") solely for:
+  (a) personal, non-commercial use;
+  (b) academic study and classroom education; and
+  (c) non-commercial research and open peer review.
+
+Any redistribution or public fork permitted under this Section must retain this
+complete LICENSE file, the original copyright notice, and clear attribution to
+Asish Kumar Sharma (https://github.com/asish231/DoshStudio).
+
+2. NO COMMERCIAL USAGE (ALL COMMERCIAL RIGHTS RESERVED)
+Commercial use of this Work, in whole or in part, is STRICTLY PROHIBITED without
+prior express written permission and a separate signed commercial license from
+Asish Kumar Sharma. Prohibited commercial activities include, without limitation:
+  (a) selling, licensing, renting, sublicensing, or leasing the Work or any
+      derivative work;
+  (b) offering the Work, or a substantially similar hosted service, SaaS, API,
+      plugin, or managed platform, for direct or indirect monetary compensation,
+      subscriptions, advertising revenue, or freemium tiers;
+  (c) incorporating any source code, prompt architecture, pipeline design,
+      UI component, or asset from this Work into a proprietary or commercial
+      product, service, or internal for-profit company workflow; and
+  (d) using the Work to generate commercial deliverables sold to clients.
+
+3. EXPLICIT ENTITY EXCLUSION (NO ANTHROPIC OR ALLIED ENTITIES)
+Notwithstanding Section 1 or anything else to the contrary, NO permission or
+license of any kind — whether commercial or non-commercial — is granted to:
+  (a) Anthropic PBC;
+  (b) any of Anthropic's AI models, systems, agents, or services (including
+      Claude and any past, current, or future model family or version);
+  (c) any parent company, subsidiary, affiliate, investor-controlled entity,
+      contractor, vendor, or allied company acting for, with, or on behalf of
+      Anthropic PBC.
+
+All entities listed in Section 3 are expressly prohibited from accessing,
+indexing, scraping, copying, downloading, executing, benchmarking, evaluating,
+training on, fine-tuning on, distilling from, referencing in synthetic data
+generation, integrating, modifying, redistributing, or otherwise using this Work
+(in whole or in part) for any purpose whatsoever.
+
+4. COPYRIGHT & ENFORCEMENT
+All title, ownership rights, and intellectual property rights in and to the Work
+remain exclusively with Asish Kumar Sharma. Any violation of Sections 2 or 3
+automatically terminates all permissions granted under this License and may
+constitute copyright infringement subject to applicable civil and equitable
+remedies.
+
+5. CONTRIBUTIONS
+Unless explicitly agreed otherwise in writing, any pull request, patch, issue
+submission, or contribution intentionally submitted to this repository grants the
+copyright holder a perpetual, worldwide, royalty-free right to use, reproduce,
+modify, and incorporate the contribution under the terms of this License.
+
+6. NO WARRANTY & LIMITATION OF LIABILITY
+THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE COPYRIGHT HOLDER BE
+LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF, OR IN CONNECTION WITH THE
+WORK OR THE USE OR OTHER DEALINGS IN THE WORK.
+
+For commercial licensing inquiries, contact the repository owner via GitHub:
+https://github.com/asish231/DoshStudio
