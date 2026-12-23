@@ -3,9 +3,10 @@
  */
 'use client';
 
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ArrowUp, Eraser, Pencil, Plus, Shield, Scissors, Trash2, Upload, Square, X } from 'lucide-react';
 import { blendModeToCanvasOp, buildCssFilterString } from '@/lib/blend-and-color';
+import { buildLayerFilterCss, hexToRgba } from '@/lib/canvas-ops';
 import {
   buildFallbackContour,
   findPolygonLabelAnchor,
@@ -17,8 +18,11 @@ import type {
   ActiveSelection,
   AdjustmentParams,
   AspectRatio,
+  MaskDisplayMode,
+  NormalizedBox,
   NormalizedPoint,
   ReferenceImageSlot,
+  ScrollBehaviorMode,
   StudioLayer,
   StudioSegment,
   StudioTool,
@@ -29,6 +33,7 @@ import {
   type ImageEditModelId,
   type TextToImageModelId,
 } from '@/lib/models';
+import type { ImageGenAvailability } from '@/lib/llm-providers';
 import ModelSelector from './ModelSelector';
 
 interface StudioCanvasProps {
@@ -52,6 +57,7 @@ interface StudioCanvasProps {
   generationMode: 'text_to_image' | 'image_edit';
   textToImageModel: TextToImageModelId;
   imageEditModel: ImageEditModelId;
+  imageGenAvailability?: ImageGenAvailability | null;
   onGenerationModeChange: (mode: 'text_to_image' | 'image_edit') => void;
   onTextToImageModelChange: (model: TextToImageModelId) => void;
   onImageEditModelChange: (model: ImageEditModelId) => void;
@@ -76,6 +82,29 @@ interface StudioCanvasProps {
   onCreateLassoSegment?: (polygon: NormalizedPoint[]) => void;
   onSubmitLassoEdit?: (segmentId: string, prompt: string) => void;
   onAutoFillLasso?: (segmentId: string) => void;
+  brushStrength?: number;
+  dodgeMode?: 'dodge' | 'burn';
+  cloneOrigin?: NormalizedPoint | null;
+  panOffset?: { x: number; y: number };
+  zoom?: number;
+  scrollBehavior?: ScrollBehaviorMode;
+  maskDisplayMode?: MaskDisplayMode;
+  showSegmentLabels?: boolean;
+  onZoomChange?: (nextZoom: number) => void;
+  onFitView?: () => void;
+  onSetCloneOrigin?: (pt: NormalizedPoint) => void;
+  onRetouchStroke?: (
+    tool: 'eraser' | 'clone' | 'heal' | 'dodge' | 'burn',
+    points: NormalizedPoint[]
+  ) => void;
+  onBucketFill?: (pt: NormalizedPoint) => void;
+  onMagicWandClick?: (pt: NormalizedPoint) => void;
+  onPlaceTextAt?: (pt: NormalizedPoint) => void;
+  onCreateShapeBox?: (kind: 'rect' | 'ellipse', box: NormalizedBox) => void;
+  onPanChange?: (offset: { x: number; y: number }) => void;
+  onApplyCrop?: () => void;
+  onCancelCrop?: () => void;
+  onSmartCrop?: () => void;
   aspectRatio: AspectRatio;
 }
 
@@ -100,6 +129,7 @@ export default function StudioCanvas({
   generationMode,
   textToImageModel,
   imageEditModel,
+  imageGenAvailability,
   onGenerationModeChange,
   onTextToImageModelChange,
   onImageEditModelChange,
@@ -124,18 +154,108 @@ export default function StudioCanvas({
   onCreateLassoSegment,
   onSubmitLassoEdit,
   onAutoFillLasso,
+  brushStrength = 0.55,
+  dodgeMode = 'dodge',
+  cloneOrigin = null,
+  panOffset = { x: 0, y: 0 },
+  zoom = 1,
+  scrollBehavior = 'pan',
+  maskDisplayMode = 'both',
+  showSegmentLabels = true,
+  onZoomChange,
+  onFitView,
+  onSetCloneOrigin,
+  onRetouchStroke,
+  onBucketFill,
+  onMagicWandClick,
+  onPlaceTextAt,
+  onCreateShapeBox,
+  onPanChange,
+  onApplyCrop,
+  onCancelCrop,
+  onSmartCrop,
   aspectRatio,
 }: StudioCanvasProps) {
   const [splitPos, setSplitPos] = useState(50);
   const [isDrawing, setIsDrawing] = useState(false);
   const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null);
+  const [panStart, setPanStart] = useState<{ cx: number; cy: number; ox: number; oy: number } | null>(null);
+  const [strokePts, setStrokePts] = useState<NormalizedPoint[]>([]);
   const [lassoPoints, setLassoPoints] = useState<NormalizedPoint[]>([]);
   const [lassoEditOpen, setLassoEditOpen] = useState(false);
   const [lassoEditPrompt, setLassoEditPrompt] = useState('');
+  const [spaceHeld, setSpaceHeld] = useState(false);
+  const mainRef = useRef<HTMLElement>(null);
   const frameRef = useRef<HTMLDivElement>(null);
   const paintCanvasRef = useRef<HTMLCanvasElement>(null);
   const refUploadRef = useRef<HTMLInputElement>(null);
   const openImgRef = useRef<HTMLInputElement>(null);
+  const zoomRef = useRef(zoom);
+  const panRef = useRef(panOffset);
+  useEffect(() => {
+    zoomRef.current = zoom;
+  }, [zoom]);
+  useEffect(() => {
+    panRef.current = panOffset;
+  }, [panOffset]);
+
+  // Hold Space anywhere outside inputs to grab & pan smoothly with trackpad/mouse
+  useEffect(() => {
+    const down = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.code === 'Space' && !e.repeat) {
+        e.preventDefault();
+        setSpaceHeld(true);
+      }
+    };
+    const up = (e: KeyboardEvent) => {
+      if (e.code === 'Space') setSpaceHeld(false);
+    };
+    window.addEventListener('keydown', down);
+    window.addEventListener('keyup', up);
+    return () => {
+      window.removeEventListener('keydown', down);
+      window.removeEventListener('keyup', up);
+    };
+  }, []);
+
+  // Native non-passive wheel listener for smooth macOS trackpad pinch-to-zoom & 2-finger pan
+  useEffect(() => {
+    const el = mainRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!onZoomChange && !onPanChange) return;
+      const shouldZoom = e.ctrlKey || e.metaKey || scrollBehavior === 'zoom';
+      e.preventDefault();
+      if (shouldZoom && onZoomChange) {
+        const curZoom = zoomRef.current;
+        const curPan = panRef.current;
+        const factor = Math.exp(-e.deltaY * 0.0045);
+        const nextZoom = Math.max(0.25, Math.min(6, Number((curZoom * factor).toFixed(3))));
+        if (nextZoom === curZoom) return;
+        const rect = el.getBoundingClientRect();
+        const cx = e.clientX - (rect.left + rect.width / 2);
+        const cy = e.clientY - (rect.top + rect.height / 2);
+        const ratio = nextZoom / curZoom;
+        onZoomChange(nextZoom);
+        if (onPanChange) {
+          onPanChange({
+            x: Math.round(cx - (cx - curPan.x) * ratio),
+            y: Math.round(cy - (cy - curPan.y) * ratio),
+          });
+        }
+      } else if (onPanChange) {
+        const curPan = panRef.current;
+        onPanChange({
+          x: Math.round(curPan.x - e.deltaX),
+          y: Math.round(curPan.y - e.deltaY),
+        });
+      }
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [onPanChange, onZoomChange, scrollBehavior]);
 
   const hasImage = currentImageUrl.trim().length > 0;
   const aspectCss =
@@ -176,18 +296,61 @@ export default function StudioCanvas({
   };
 
   const handlePointerDown = (e: React.PointerEvent) => {
-    if (activeTool === 'select' || activeTool === 'sam-point') return;
+    if (spaceHeld || e.button === 1 || activeTool === 'pan') {
+      e.preventDefault();
+      setPanStart({ cx: e.clientX, cy: e.clientY, ox: panOffset.x, oy: panOffset.y });
+      return;
+    }
+    if (activeTool === 'zoom' && onZoomChange) {
+      const next = e.altKey
+        ? Math.max(0.25, Number((zoom / 1.25).toFixed(2)))
+        : Math.min(6, Number((zoom * 1.25).toFixed(2)));
+      onZoomChange(next);
+      return;
+    }
+    if (activeTool === 'select') return;
     const pt = getNormalizedCoords(e);
+
+    if (activeTool === 'sam-point' && onMagicWandClick) {
+      onMagicWandClick(pt);
+      return;
+    }
+
+    if (activeTool === 'magic-wand') {
+      onMagicWandClick?.(pt);
+      return;
+    }
+
+    if (activeTool === 'fill') {
+      onBucketFill?.(pt);
+      return;
+    }
+
+    if (activeTool === 'text') {
+      onPlaceTextAt?.(pt);
+      return;
+    }
+
+    if (activeTool === 'clone' && e.altKey) {
+      onSetCloneOrigin?.(pt);
+      return;
+    }
 
     if (activeTool === 'lasso') {
       setLassoPoints([pt]);
       return;
     }
 
-    if (activeTool === 'marquee-rect' || activeTool === 'marquee-ellipse' || activeTool === 'crop') {
+    if (
+      activeTool === 'marquee-rect' ||
+      activeTool === 'marquee-ellipse' ||
+      activeTool === 'crop' ||
+      activeTool === 'shape-rect' ||
+      activeTool === 'shape-ellipse'
+    ) {
       setDragStart(pt);
       onSelectionChange({
-        type: activeTool === 'marquee-ellipse' ? 'ellipse' : 'rect',
+        type: activeTool === 'marquee-ellipse' || activeTool === 'shape-ellipse' ? 'ellipse' : 'rect',
         box: { x: pt.x, y: pt.y, w: 0.01, h: 0.01 },
         feather: 0,
         inverted: false,
@@ -195,7 +358,38 @@ export default function StudioCanvas({
       return;
     }
 
-    if (activeTool === 'brush' || activeTool === 'eraser' || activeTool === 'heal' || activeTool === 'dodge') {
+    if (
+      activeTool === 'eraser' ||
+      activeTool === 'clone' ||
+      activeTool === 'heal' ||
+      activeTool === 'dodge'
+    ) {
+      setStrokePts([pt]);
+      setIsDrawing(true);
+      const cvs = paintCanvasRef.current;
+      const ctx = cvs?.getContext('2d');
+      if (cvs && ctx) {
+        ctx.beginPath();
+        ctx.moveTo(pt.x * cvs.width, pt.y * cvs.height);
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.lineWidth = brushSize * 2;
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.strokeStyle =
+          activeTool === 'eraser'
+            ? 'rgba(220,38,38,0.28)'
+            : activeTool === 'dodge'
+            ? dodgeMode === 'burn'
+              ? 'rgba(0,0,0,0.22)'
+              : 'rgba(255,255,255,0.38)'
+            : activeTool === 'heal'
+            ? 'rgba(17,17,17,0.18)'
+            : 'rgba(37,99,235,0.22)';
+      }
+      return;
+    }
+
+    if (activeTool === 'brush') {
       const cvs = paintCanvasRef.current;
       if (!cvs) return;
       const ctx = cvs.getContext('2d');
@@ -206,12 +400,20 @@ export default function StudioCanvas({
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
       ctx.lineWidth = brushSize * 2;
-      ctx.strokeStyle = activeTool === 'eraser' ? '#ffffff' : activeTool === 'dodge' ? 'rgba(255,255,255,0.25)' : brushColor;
-      ctx.globalCompositeOperation = activeTool === 'eraser' ? 'destination-out' : 'source-over';
+      ctx.strokeStyle = brushColor;
+      ctx.globalCompositeOperation = 'source-over';
     }
   };
 
   const handlePointerMove = (e: React.PointerEvent) => {
+    if (panStart && activeTool === 'pan' && onPanChange) {
+      onPanChange({
+        x: panStart.ox + (e.clientX - panStart.cx),
+        y: panStart.oy + (e.clientY - panStart.cy),
+      });
+      return;
+    }
+
     const pt = getNormalizedCoords(e);
 
     if (activeTool === 'lasso' && lassoPoints.length > 0) {
@@ -223,13 +425,20 @@ export default function StudioCanvas({
       return;
     }
 
-    if (dragStart && (activeTool === 'marquee-rect' || activeTool === 'marquee-ellipse' || activeTool === 'crop')) {
+    if (
+      dragStart &&
+      (activeTool === 'marquee-rect' ||
+        activeTool === 'marquee-ellipse' ||
+        activeTool === 'crop' ||
+        activeTool === 'shape-rect' ||
+        activeTool === 'shape-ellipse')
+    ) {
       const x = Math.min(dragStart.x, pt.x);
       const y = Math.min(dragStart.y, pt.y);
       const w = Math.abs(pt.x - dragStart.x);
       const h = Math.abs(pt.y - dragStart.y);
       onSelectionChange({
-        type: activeTool === 'marquee-ellipse' ? 'ellipse' : 'rect',
+        type: activeTool === 'marquee-ellipse' || activeTool === 'shape-ellipse' ? 'ellipse' : 'rect',
         box: { x, y, w, h },
         feather: 0,
         inverted: false,
@@ -237,16 +446,30 @@ export default function StudioCanvas({
       return;
     }
 
-    if (isDrawing && paintCanvasRef.current) {
-      const cvs = paintCanvasRef.current;
-      const ctx = cvs.getContext('2d');
-      if (!ctx) return;
-      ctx.lineTo(pt.x * cvs.width, pt.y * cvs.height);
-      ctx.stroke();
+    if (isDrawing) {
+      if (
+        activeTool === 'eraser' ||
+        activeTool === 'clone' ||
+        activeTool === 'heal' ||
+        activeTool === 'dodge'
+      ) {
+        setStrokePts((prev) => [...prev.slice(-140), pt]);
+      }
+      if (paintCanvasRef.current) {
+        const cvs = paintCanvasRef.current;
+        const ctx = cvs.getContext('2d');
+        if (!ctx) return;
+        ctx.lineTo(pt.x * cvs.width, pt.y * cvs.height);
+        ctx.stroke();
+      }
     }
   };
 
   const handlePointerUp = async () => {
+    if (panStart) {
+      setPanStart(null);
+      return;
+    }
     if (activeTool === 'lasso' && lassoPoints.length > 0) {
       const pts = lassoPoints;
       setLassoPoints([]);
@@ -262,15 +485,39 @@ export default function StudioCanvas({
       return;
     }
     if (dragStart) {
+      const sel = activeSelection;
       setDragStart(null);
+      if (
+        (activeTool === 'shape-rect' || activeTool === 'shape-ellipse') &&
+        sel &&
+        sel.box.w >= 0.03 &&
+        sel.box.h >= 0.03 &&
+        onCreateShapeBox
+      ) {
+        onCreateShapeBox(activeTool === 'shape-ellipse' ? 'ellipse' : 'rect', sel.box);
+        onSelectionChange(null);
+      }
       return;
     }
-    if (isDrawing && paintCanvasRef.current) {
+    if (isDrawing) {
       setIsDrawing(false);
       const strokeCanvas = paintCanvasRef.current;
-      const ctx = strokeCanvas.getContext('2d');
-      if (!ctx) return;
-      // Composite brush layer onto base image
+      const ctx = strokeCanvas?.getContext('2d');
+      if (
+        (activeTool === 'eraser' ||
+          activeTool === 'clone' ||
+          activeTool === 'heal' ||
+          activeTool === 'dodge') &&
+        strokePts.length > 0
+      ) {
+        const pts = strokePts;
+        setStrokePts([]);
+        if (strokeCanvas && ctx) ctx.clearRect(0, 0, strokeCanvas.width, strokeCanvas.height);
+        const mappedTool = activeTool === 'dodge' ? dodgeMode : activeTool;
+        onRetouchStroke?.(mappedTool, pts);
+        return;
+      }
+      if (!strokeCanvas || !ctx) return;
       const img = new window.Image();
       img.crossOrigin = 'anonymous';
       img.onload = () => {
@@ -289,7 +536,13 @@ export default function StudioCanvas({
   };
 
   return (
-    <main className="relative flex min-w-0 flex-1 flex-col items-center justify-center bg-[#F7F7F8] overflow-hidden">
+    <main
+      ref={mainRef}
+      onDoubleClick={(e) => {
+        if (e.target === e.currentTarget && onFitView) onFitView();
+      }}
+      className="relative flex min-w-0 flex-1 flex-col items-center justify-center bg-[#F7F7F8] overflow-hidden"
+    >
       {/* Contextual manual tool bar */}
       {showToolBar && (
         <div className="absolute top-3 left-1/2 z-30 flex -translate-x-1/2 items-center gap-3 rounded-xl border border-[#E5E5E7] bg-white px-3.5 py-2 shadow-sm">
@@ -350,7 +603,7 @@ export default function StudioCanvas({
               <Upload className="h-4 w-4 text-[#5F6368]" />
               Open image
             </button>
-            <p className="mt-2.5 text-[12px] text-[#86868B]">
+            <p className="mt-2.5 text-center px-4 text-[12px] text-[#5F6368]">
               Paste an image directly (Ctrl+V), open a file, or describe one below
             </p>
             <input
@@ -372,15 +625,24 @@ export default function StudioCanvas({
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
-          className="relative max-h-full max-w-full overflow-hidden rounded-lg border border-[#E5E5E7] shadow-sm checkerboard-bg select-none"
+          className="relative max-h-full max-w-full overflow-hidden rounded-lg border border-[#E5E5E7] shadow-sm checkerboard-bg select-none will-change-transform"
           style={{
+            transform:
+              panOffset.x || panOffset.y || zoom !== 1
+                ? `translate(${panOffset.x}px, ${panOffset.y}px) scale(${zoom})`
+                : undefined,
+            transformOrigin: 'center center',
             cursor:
-              activeTool === 'select'
+              spaceHeld || activeTool === 'pan'
+                ? panStart
+                  ? 'grabbing'
+                  : 'grab'
+                : activeTool === 'zoom'
+                ? 'zoom-in'
+                : activeTool === 'select'
                 ? 'default'
-                : activeTool === 'pan'
-                ? 'grab'
-                : activeTool === 'sam-point'
-                ? 'crosshair'
+                : activeTool === 'text'
+                ? 'text'
                 : 'crosshair',
           }}
         >
@@ -389,8 +651,15 @@ export default function StudioCanvas({
             src={currentImageUrl}
             alt="Active studio canvas"
             draggable={false}
-            className="block max-h-[calc(100vh-200px)] max-w-full object-contain transition-[filter] duration-75"
-            style={{ filter: filterCss }}
+            className={`block max-h-[calc(100vh-200px)] max-w-full object-contain transition-[filter] duration-75 ${
+              layers[0] && !layers[0].visible ? 'invisible' : ''
+            }`}
+            style={{
+              filter: [filterCss, layers[0] ? buildLayerFilterCss(layers[0]) : '']
+                .filter(Boolean)
+                .join(' '),
+              opacity: layers[0] ? (layers[0].opacity / 100) * (layers[0].fillOpacity / 100) : 1,
+            }}
           />
 
           {/* Non-destructive extra layers (solid washes, text, shapes, isolated silhouette layers) */}
@@ -400,6 +669,8 @@ export default function StudioCanvas({
             }
             const op = (layer.opacity / 100) * (layer.fillOpacity / 100);
             const blend = layer.blendMode === 'normal' ? 'normal' : blendModeToCanvasOp(layer.blendMode);
+            const tf = layer.transform;
+            const cssTransform = `translate(${tf.x}px, ${tf.y}px) rotate(${tf.rotation}deg) scale(${tf.scaleX * (tf.flipX ? -1 : 1)}, ${tf.scaleY * (tf.flipY ? -1 : 1)})`;
 
             if (layer.type === 'solid' && layer.solidColor) {
               return (
@@ -416,14 +687,30 @@ export default function StudioCanvas({
             }
 
             if (layer.type === 'text' && layer.textContent) {
+              const fontFamily =
+                layer.textFont === 'serif'
+                  ? 'Georgia, "Times New Roman", serif'
+                  : layer.textFont === 'mono'
+                  ? '"SF Mono", ui-monospace, monospace'
+                  : layer.textFont === 'display'
+                  ? '"Arial Black", "Plus Jakarta Sans", sans-serif'
+                  : 'var(--font-sans), system-ui, sans-serif';
               return (
                 <div
                   key={layer.id}
-                  className="pointer-events-none absolute left-[8%] top-[12%] font-semibold tracking-tight"
+                  className="pointer-events-none absolute tracking-tight whitespace-pre-wrap"
                   style={{
+                    left: `${(layer.textPos?.x ?? 0.08) * 100}%`,
+                    top: `${(layer.textPos?.y ?? 0.12) * 100}%`,
                     color: layer.textColor ?? '#111111',
                     fontSize: `${layer.textSize ?? 36}px`,
+                    fontWeight: layer.textBold === false ? 400 : 700,
+                    fontStyle: layer.textItalic ? 'italic' : 'normal',
+                    textAlign: layer.textAlign ?? 'left',
+                    fontFamily,
+                    textShadow: layer.textShadow ? '0 3px 12px rgba(0,0,0,0.45)' : undefined,
                     opacity: op,
+                    transform: cssTransform,
                   }}
                 >
                   {layer.textContent}
@@ -432,20 +719,32 @@ export default function StudioCanvas({
             }
 
             if (layer.type === 'shape') {
+              const sb = layer.shapeBox ?? { x: 0.24, y: 0.24, w: 0.18, h: 0.18 };
+              const boxShadow = layer.styles?.dropShadow?.enabled
+                ? `${layer.styles.dropShadow.offsetX}px ${layer.styles.dropShadow.offsetY}px ${layer.styles.dropShadow.blur}px ${hexToRgba(layer.styles.dropShadow.color, layer.styles.dropShadow.opacity / 100)}`
+                : undefined;
               return (
                 <div
                   key={layer.id}
-                  className="pointer-events-none absolute left-[24%] top-[24%] h-[18%] w-[18%] rounded-md"
+                  className="pointer-events-none absolute"
                   style={{
+                    left: `${sb.x * 100}%`,
+                    top: `${sb.y * 100}%`,
+                    width: `${sb.w * 100}%`,
+                    height: `${sb.h * 100}%`,
+                    borderRadius: layer.shapeKind === 'ellipse' ? '9999px' : `${layer.shapeRadius ?? 10}px`,
                     backgroundColor: layer.solidColor ?? '#111111',
                     opacity: op,
+                    boxShadow,
                     mixBlendMode: (blend === 'source-over' ? 'normal' : blend) as React.CSSProperties['mixBlendMode'],
+                    transform: cssTransform,
                   }}
                 />
               );
             }
 
             if (layer.type === 'image' && layer.imageDataUrl?.trim()) {
+              const layerFilter = buildLayerFilterCss(layer);
               return (
                 <img
                   key={layer.id}
@@ -454,7 +753,9 @@ export default function StudioCanvas({
                   className="pointer-events-none absolute inset-0 h-full w-full object-contain"
                   style={{
                     opacity: op,
+                    filter: layerFilter || undefined,
                     mixBlendMode: (blend === 'source-over' ? 'normal' : blend) as React.CSSProperties['mixBlendMode'],
+                    transform: cssTransform,
                   }}
                 />
               );
@@ -475,7 +776,7 @@ export default function StudioCanvas({
           {/* Subtle analog grain texture */}
           {adjustments.grain > 0 && (
             <div
-              className="pointer-events-none absolute inset-0 opacity-30"
+              className="pointer-events-none absolute inset-0"
               style={{
                 backgroundImage:
                   'radial-gradient(rgba(0,0,0,0.28) 0.7px, transparent 0.7px)',
@@ -536,19 +837,87 @@ export default function StudioCanvas({
             />
           )}
 
-          {/* Active Marquee Selection */}
-          {activeSelection && (
+          {/* Clone Stamp sampled source crosshair */}
+          {activeTool === 'clone' && cloneOrigin && (
             <div
-              className={`pointer-events-none absolute border-2 border-dashed border-white shadow-[0_0_0_1px_rgba(0,0,0,0.65)] ${
-                activeSelection.type === 'ellipse' ? 'rounded-full' : 'rounded-sm'
-              }`}
-              style={{
-                left: `${activeSelection.box.x * 100}%`,
-                top: `${activeSelection.box.y * 100}%`,
-                width: `${activeSelection.box.w * 100}%`,
-                height: `${activeSelection.box.h * 100}%`,
-              }}
+              className="pointer-events-none absolute z-30 h-5 w-5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-[#111111] shadow-[0_0_0_1px_#ffffff]"
+              style={{ left: `${cloneOrigin.x * 100}%`, top: `${cloneOrigin.y * 100}%` }}
             />
+          )}
+
+          {/* Active Marquee Selection OR Interactive Crop Frame with rule-of-thirds */}
+          {activeSelection && (
+            <>
+              {activeTool === 'crop' && (
+                <div
+                  className="pointer-events-none absolute inset-0 z-20"
+                  style={{
+                    boxShadow: 'none',
+                  }}
+                >
+                  <div
+                    className="absolute z-20 border-2 border-white shadow-[0_0_0_9999px_rgba(0,0,0,0.45)]"
+                    style={{
+                      left: `${activeSelection.box.x * 100}%`,
+                      top: `${activeSelection.box.y * 100}%`,
+                      width: `${activeSelection.box.w * 100}%`,
+                      height: `${activeSelection.box.h * 100}%`,
+                    }}
+                  >
+                    <div className="grid h-full w-full grid-cols-3 grid-rows-3">
+                      {Array.from({ length: 9 }).map((_, idx) => (
+                        <div key={idx} className="border border-white/35" />
+                      ))}
+                    </div>
+                  </div>
+                  <div
+                    className="pointer-events-auto absolute bottom-3 left-1/2 z-40 flex -translate-x-1/2 items-center gap-1.5 rounded-full bg-white px-2.5 py-1 shadow-md"
+                    onPointerDown={(e) => e.stopPropagation()}
+                  >
+                    {onSmartCrop && (
+                      <button
+                        type="button"
+                        onClick={onSmartCrop}
+                        className="rounded-full px-2 py-0.5 text-[11px] font-medium text-[#111111] hover:bg-[#F2F2F4]"
+                      >
+                        AI Smart Crop
+                      </button>
+                    )}
+                    {onApplyCrop && (
+                      <button
+                        type="button"
+                        onClick={onApplyCrop}
+                        className="rounded-full bg-[#111111] px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-[#27272A]"
+                      >
+                        Apply Crop
+                      </button>
+                    )}
+                    {onCancelCrop && (
+                      <button
+                        type="button"
+                        onClick={onCancelCrop}
+                        className="rounded-full px-2 py-0.5 text-[11px] text-[#52525B] hover:bg-[#F2F2F4]"
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+              {activeTool !== 'crop' && (
+                <div
+                  className={`pointer-events-none absolute border-2 border-dashed border-white shadow-[0_0_0_1px_rgba(0,0,0,0.65)] ${
+                    activeSelection.type === 'ellipse' ? 'rounded-full' : 'rounded-sm'
+                  }`}
+                  style={{
+                    left: `${activeSelection.box.x * 100}%`,
+                    top: `${activeSelection.box.y * 100}%`,
+                    width: `${activeSelection.box.w * 100}%`,
+                    height: `${activeSelection.box.h * 100}%`,
+                  }}
+                />
+              )}
+            </>
           )}
 
           {/* Live Freehand Lasso Drawing Polygon Overlay */}
@@ -575,7 +944,33 @@ export default function StudioCanvas({
             </svg>
           )}
 
-          {/* Grok-style interactive Silhouette Polygon Masks & Floating Labels */}
+          {/* Exact Pixel Alpha Mask Overlays (for AI Matte / Pixel-Flow / SlimSAM segments) */}
+          {(activeTool === 'select' || activeTool === 'sam-point') &&
+            maskDisplayMode !== 'outline' &&
+            segments.map((seg) => {
+              if (!seg.visible || seg.isGroup || !seg.maskDataUrl) return null;
+              const isSelected = selectedSegmentIds.includes(seg.id);
+              const isHovered = hoveredSegmentId === seg.id;
+              if (!isSelected && !isHovered) return null;
+              return (
+                <div
+                  key={`mask_${seg.id}`}
+                  data-testid={`pixel-mask-overlay-${seg.name.toLowerCase().replace(/\s+/g, '-')}`}
+                  className="pointer-events-none absolute inset-0 z-20 transition-opacity duration-100"
+                  style={{
+                    backgroundColor: isSelected ? 'rgba(6, 182, 212, 0.36)' : 'rgba(6, 182, 212, 0.22)',
+                    maskImage: `url(${seg.maskDataUrl})`,
+                    maskSize: '100% 100%',
+                    maskRepeat: 'no-repeat',
+                    WebkitMaskImage: `url(${seg.maskDataUrl})`,
+                    WebkitMaskSize: '100% 100%',
+                    WebkitMaskRepeat: 'no-repeat',
+                  }}
+                />
+              );
+            })}
+
+          {/* Grok-style interactive Silhouette Polygon Masks & Sharp Spike Contours */}
           {(activeTool === 'select' || activeTool === 'sam-point') && segments.length > 0 && (
             <svg
               viewBox="0 0 100 100"
@@ -588,9 +983,17 @@ export default function StudioCanvas({
                   seg.polygon && seg.polygon.length >= 3
                     ? seg.polygon
                     : buildFallbackContour(seg.bbox, 14);
-                const d = polygonToSvgPath(poly);
+                const isSharp =
+                  seg.contourStyle === 'sharp' ||
+                  seg.maskEngine === 'fal-matte' ||
+                  seg.maskEngine === 'pixel-flow' ||
+                  seg.maskEngine === 'slimsam';
+                const d = polygonToSvgPath(poly, isSharp);
                 const isHighlighted = highlightedIds.has(seg.id);
                 const isSelected = selectedSegmentIds.includes(seg.id);
+                const showFill =
+                  maskDisplayMode !== 'outline' && !seg.maskDataUrl;
+                const showStroke = maskDisplayMode !== 'mask' && isHighlighted;
                 return (
                   <path
                     key={seg.id}
@@ -613,17 +1016,20 @@ export default function StudioCanvas({
                     vectorEffect="non-scaling-stroke"
                     className="pointer-events-auto cursor-pointer transition-all duration-100 focus:outline-none"
                     fill={
-                      isSelected
-                        ? 'rgba(255,255,255,0.16)'
-                        : isHighlighted
-                        ? 'rgba(255,255,255,0.10)'
+                      showFill
+                        ? isSelected
+                          ? 'rgba(255,255,255,0.16)'
+                          : isHighlighted
+                          ? 'rgba(255,255,255,0.10)'
+                          : 'rgba(255,255,255,0.001)'
                         : 'rgba(255,255,255,0.001)'
                     }
-                    stroke={isHighlighted ? '#ffffff' : 'transparent'}
-                    strokeWidth={isSelected ? 2.5 : 1.75}
+                    stroke={showStroke ? '#ffffff' : 'transparent'}
+                    strokeWidth={isSelected ? 2 : 1.5}
+                    strokeLinejoin={isSharp ? 'miter' : 'round'}
                     style={
-                      isHighlighted
-                        ? { filter: 'drop-shadow(0 0 2px rgba(17,17,17,0.85))' }
+                      showStroke
+                        ? { filter: 'drop-shadow(0 0 2px rgba(17,17,17,0.9))' }
                         : undefined
                     }
                   />
@@ -631,7 +1037,8 @@ export default function StudioCanvas({
               })}
             </svg>
           )}
-          {(activeTool === 'select' || activeTool === 'sam-point') &&
+          {showSegmentLabels &&
+            (activeTool === 'select' || activeTool === 'sam-point') &&
             segments.map((seg) => {
               if (!seg.visible || seg.isGroup || !highlightedIds.has(seg.id)) return null;
               if (
@@ -808,23 +1215,23 @@ export default function StudioCanvas({
           </div>
         )}
 
-        {/* Main Prompt Input Capsule */}
+        {/* Modern single-surface borderless floating prompt capsule */}
         <form
           onSubmit={(e) => {
             e.preventDefault();
             onSubmitPrompt(promptValue);
           }}
-          className="pointer-events-auto flex w-full max-w-3xl flex-col gap-1.5 rounded-2xl border border-[#E5E5E7] bg-white px-3 py-2 shadow-md focus-within:border-[#111111]"
+          className="pointer-events-auto flex w-full max-w-3xl flex-col gap-1 rounded-[24px] border border-[#E5E5E7] bg-white px-2.5 py-2 shadow-[0_4px_20px_rgba(0,0,0,0.06)] focus-within:border-[#C4C4CC]"
         >
           {/* Attached / Pasted Reference Previews directly inside prompt bar */}
           {referenceSlots.length > 0 && (
-            <div className="flex flex-wrap gap-1.5 px-1 pt-0.5" data-testid="prompt-ref-previews">
+            <div className="flex flex-wrap gap-1.5 px-1.5 pt-1" data-testid="prompt-ref-previews">
               {referenceSlots
                 .filter((slot) => slot.dataUrl?.trim())
                 .map((slot) => (
                 <div
                   key={slot.id}
-                  className="relative h-12 w-12 overflow-hidden rounded-lg border border-[#E5E5E7] bg-[#F7F7F8]"
+                  className="relative h-12 w-12 overflow-hidden rounded-xl border border-[#ECECEF] bg-[#F7F7F8]"
                 >
                   <img
                     src={slot.dataUrl}
@@ -846,13 +1253,13 @@ export default function StudioCanvas({
             </div>
           )}
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 sm:flex-nowrap">
             <button
               type="button"
               onClick={() => refUploadRef.current?.click()}
               aria-label="Attach reference image"
               title="Attach reference image"
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[#5F6368] hover:bg-[#F2F2F3] hover:text-[#111111]"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#F2F2F4] text-[#111111] transition-colors hover:bg-[#E7E7EC]"
             >
               <Plus className="h-4 w-4" />
             </button>
@@ -884,88 +1291,50 @@ export default function StudioCanvas({
               }}
               placeholder={
                 generationMode === 'text_to_image'
-                  ? 'Describe an image or paste a reference (Ctrl+V)…'
+                  ? 'Describe an image or paste a reference...'
                   : selectedSegments.length > 0
-                  ? `Describe your edit for ${selectedSegments.map((s) => s.name).join(', ')}…`
-                  : 'Describe your edit or paste a reference (Ctrl+V)…'
+                  ? `Edit ${selectedSegments.map((s) => s.name).join(', ')}...`
+                  : 'Describe your edit or paste a reference...'
               }
               aria-label="Edit or generate prompt"
-              className="min-w-0 flex-1 bg-transparent text-[13px] text-[#111111] placeholder:text-[#86868B] outline-none"
+              className="min-w-[100px] sm:min-w-[140px] flex-1 bg-transparent px-1.5 text-[13.5px] text-[#111111] placeholder:text-[#5F6368] focus:outline-none"
             />
 
-            <button
-              type="button"
-              onClick={onToggleProtectIdentity}
-              aria-label="Toggle identity preservation"
-              aria-pressed={protectIdentity}
-              title={protectIdentity ? 'Identity & pose protection enabled' : 'Identity protection off'}
-              className={`flex h-8 items-center gap-1 rounded-lg px-2 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
-                protectIdentity
-                  ? 'bg-[#F2F2F3] text-[#111111]'
-                  : 'text-[#86868B] hover:bg-[#F2F2F3]'
-              }`}
-            >
-              <Shield className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Protect</span>
-            </button>
+            <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-0.5 sm:gap-1 sm:flex-nowrap">
+              <div className="flex items-center text-[11.5px]" role="group" aria-label="Generation mode">
+                <button
+                  type="button"
+                  onClick={() => onGenerationModeChange('text_to_image')}
+                  aria-pressed={generationMode === 'text_to_image'}
+                  className={`rounded-full px-2 py-1 transition-colors whitespace-nowrap ${
+                    generationMode === 'text_to_image'
+                      ? 'bg-[#F2F2F4] font-semibold text-[#111111]'
+                      : 'text-[#5F6368] hover:text-[#111111]'
+                  }`}
+                >
+                  Create
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onGenerationModeChange('image_edit')}
+                  aria-pressed={generationMode === 'image_edit'}
+                  className={`rounded-full px-2 py-1 transition-colors whitespace-nowrap ${
+                    generationMode === 'image_edit'
+                      ? 'bg-[#F2F2F4] font-semibold text-[#111111]'
+                      : 'text-[#5F6368] hover:text-[#111111]'
+                  }`}
+                >
+                  Edit
+                </button>
+              </div>
 
-            {isBusy && onStopRunning ? (
-              <button
-                type="button"
-                onClick={onStopRunning}
-                aria-label="Stop running task"
-                title="Stop"
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#111111] text-white hover:bg-[#27272A] transition-colors"
-              >
-                <Square className="h-3 w-3 fill-current" />
-              </button>
-            ) : (
-              <button
-                type="submit"
-                disabled={isBusy || (!promptValue.trim() && referenceSlots.length === 0)}
-                aria-label={generationMode === 'text_to_image' ? 'Generate image' : 'Run edit'}
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#111111] text-white hover:bg-[#27272A] disabled:opacity-30 transition-colors"
-              >
-                <ArrowUp className="h-4 w-4" />
-              </button>
-            )}
-          </div>
-
-          {/* Slim Mode + Model Selector Strip */}
-          <div className="flex items-center justify-between gap-2 border-t border-[#F0F0F2] pt-1.5 pl-1">
-            <div className="flex items-center gap-1 rounded-lg bg-[#F2F2F3] p-0.5">
-              <button
-                type="button"
-                onClick={() => onGenerationModeChange('text_to_image')}
-                aria-pressed={generationMode === 'text_to_image'}
-                className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
-                  generationMode === 'text_to_image'
-                    ? 'bg-white text-[#111111] shadow-sm'
-                    : 'text-[#5F6368] hover:text-[#111111]'
-                }`}
-              >
-                Text-to-image
-              </button>
-              <button
-                type="button"
-                onClick={() => onGenerationModeChange('image_edit')}
-                aria-pressed={generationMode === 'image_edit'}
-                className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
-                  generationMode === 'image_edit'
-                    ? 'bg-white text-[#111111] shadow-sm'
-                    : 'text-[#5F6368] hover:text-[#111111]'
-                }`}
-              >
-                Image edit
-              </button>
-            </div>
-
-            <div className="flex items-center gap-1.5 shrink-0">
               {generationMode === 'text_to_image' ? (
                 <ModelSelector
                   modeLabel="Text-to-image"
                   models={TEXT_TO_IMAGE_MODELS}
                   value={textToImageModel}
+                  imageGenAvailability={imageGenAvailability}
+                  compact
                   onChange={(id) => onTextToImageModelChange(id as TextToImageModelId)}
                 />
               ) : (
@@ -973,8 +1342,46 @@ export default function StudioCanvas({
                   modeLabel="Image edit"
                   models={IMAGE_EDIT_MODELS}
                   value={imageEditModel}
+                  imageGenAvailability={imageGenAvailability}
+                  compact
                   onChange={(id) => onImageEditModelChange(id as ImageEditModelId)}
                 />
+              )}
+
+              <button
+                type="button"
+                onClick={onToggleProtectIdentity}
+                aria-label="Toggle identity preservation"
+                aria-pressed={protectIdentity}
+                title={protectIdentity ? 'Identity lock on' : 'Identity lock off'}
+                className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors ${
+                  protectIdentity
+                    ? 'bg-[#F2F2F4] text-[#111111]'
+                    : 'text-[#5F6368] hover:bg-[#F5F5F7] hover:text-[#111111]'
+                }`}
+              >
+                <Shield className="h-3.5 w-3.5" />
+              </button>
+
+              {isBusy && onStopRunning ? (
+                <button
+                  type="button"
+                  onClick={onStopRunning}
+                  aria-label="Stop running task"
+                  title="Stop"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#111111] text-white transition-colors hover:bg-[#27272A]"
+                >
+                  <Square className="h-3 w-3 fill-current" />
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  disabled={isBusy || (!promptValue.trim() && referenceSlots.length === 0)}
+                  aria-label={generationMode === 'text_to_image' ? 'Generate image' : 'Run edit'}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#111111] text-white transition-colors hover:bg-[#27272A] disabled:opacity-30"
+                >
+                  <ArrowUp className="h-4 w-4" />
+                </button>
               )}
             </div>
           </div>

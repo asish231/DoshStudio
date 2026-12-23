@@ -4,6 +4,19 @@
 import { NextRequest } from 'next/server';
 import { ai, isGeminiKeyConfigured, parseDataUrl } from '@/lib/gemini';
 import { extractStyleOptions } from '@/lib/decision-harness';
+import {
+  normalizeLlmProviderPreference,
+  type LlmProviderPreference,
+  type LlmTaskKind,
+} from '@/lib/llm-providers';
+import {
+  CODEX_DECOMPOSE_OUTPUT_SCHEMA,
+  getProviderAvailability,
+  runWithProviderFallback,
+  type LlmImageInput,
+  type LlmStreamCallbacks,
+  type SearchSourceItem,
+} from '@/lib/server-llm';
 
 export const runtime = 'nodejs';
 
@@ -20,11 +33,34 @@ interface ChatRequestPayload {
   customRules?: string[];
   thinkingLevel?: 'low' | 'medium' | 'high';
   enableSearch?: boolean;
-}
-
-interface SearchSourceItem {
-  title: string;
-  url: string;
+  llmProvider?: LlmProviderPreference;
+  studioContext?: {
+    activeTool?: string;
+    activeLayerName?: string;
+    layers?: Array<{
+      name: string;
+      type: string;
+      visible: boolean;
+      opacity: number;
+      blendMode: string;
+      aiLayerRole?: string;
+      hasShadow?: boolean;
+      contrast?: number;
+      brightness?: number;
+    }>;
+    segments?: string[];
+    globalAdjustments?: {
+      brightness: number;
+      contrast: number;
+      saturation: number;
+      grayscale: boolean;
+      vignette: number;
+      grain: number;
+    };
+    lastImageGenModel?: string;
+    lastImageGenPrompt?: string;
+    activeContract?: string[];
+  };
 }
 
 function encodeSse(event: string, data: unknown): Uint8Array {
@@ -53,9 +89,13 @@ function collectSourcesFromObj(obj: unknown, out: SearchSourceItem[], seen: Set<
 }
 
 export async function POST(req: NextRequest) {
-  if (!isGeminiKeyConfigured()) {
+  const avail = getProviderAvailability();
+  if (!avail.codex.available && !avail['asi-ultra'].available && !avail.gemini.available) {
     return new Response(
-      JSON.stringify({ error: 'GEMINI_API_KEY is not configured in Settings > Secrets.' }),
+      JSON.stringify({
+        error:
+          'No LLM provider is available. Install Codex CLI, configure asi-one in ~/.config/opencode/opencode.json, or set GEMINI_API_KEY as fallback.',
+      }),
       { status: 503, headers: { 'Content-Type': 'application/json' } }
     );
   }
@@ -79,15 +119,18 @@ export async function POST(req: NextRequest) {
   }
 
   const mode = payload.mode ?? 'chat';
+  const preference = normalizeLlmProviderPreference(payload.llmProvider);
   const inputBlocks: Array<
     | { type: 'text'; text: string }
     | { type: 'image'; mime_type: string; data: string }
   > = [];
+  const imageInputs: LlmImageInput[] = [];
 
   // Attach user-pasted/uploaded images from chat
   for (const rawImg of (payload.images ?? []).slice(0, 4)) {
     const parsed = parseDataUrl(rawImg);
     if (parsed) {
+      imageInputs.push(parsed);
       inputBlocks.push({
         type: 'image',
         mime_type: parsed.mimeType,
@@ -100,6 +143,7 @@ export async function POST(req: NextRequest) {
   if (payload.canvasImageUrl && mode !== 'style_research') {
     const parsedCanvas = parseDataUrl(payload.canvasImageUrl);
     if (parsedCanvas) {
+      imageInputs.push(parsedCanvas);
       inputBlocks.push({
         type: 'text',
         text: 'Current studio canvas image:',
@@ -130,6 +174,21 @@ export async function POST(req: NextRequest) {
       ? `Selected segments: ${payload.selectedSegments.join(', ')}. `
       : '';
 
+  const studioCtxNote = payload.studioContext
+    ? `Live Studio State: activeTool=${payload.studioContext.activeTool ?? 'select'}, activeLayer=${payload.studioContext.activeLayerName ?? 'none'}, lastImageGenModel=${payload.studioContext.lastImageGenModel ?? 'none'}, lastImageGenPrompt=${payload.studioContext.lastImageGenPrompt ? `"${payload.studioContext.lastImageGenPrompt.slice(0, 260)}"` : 'none'}, lockedContract=[${(payload.studioContext.activeContract ?? []).join(' | ')}], layers=[${(
+        payload.studioContext.layers ?? []
+      )
+        .map(
+          (l) =>
+            `${l.name}(${l.type}${l.aiLayerRole ? `:${l.aiLayerRole}` : ''},${
+              l.visible ? 'vis' : 'hid'
+            },op:${l.opacity}%,blend:${l.blendMode}${l.hasShadow ? ',shadow' : ''}${
+              l.contrast ? `,con:${l.contrast}` : ''
+            }${l.brightness ? `,bri:${l.brightness}` : ''})`
+        )
+        .join(', ')}], segments=[${(payload.studioContext.segments ?? []).slice(0, 14).join(', ')}]. `
+    : '';
+
   const skillsNote =
     payload.activeSkills && payload.activeSkills.length > 0
       ? `Active Studio Skills: ${payload.activeSkills.join(', ')}. `
@@ -139,16 +198,21 @@ export async function POST(req: NextRequest) {
       ? `User/Project Rules: ${payload.customRules.slice(0, 6).join(' | ')}. `
       : '';
 
+  const canvasContextPrefix =
+    payload.canvasImageUrl && mode !== 'style_research' && imageInputs.length > 0
+      ? 'The last attached image is the current studio canvas image. '
+      : '';
+
   const textPrompt =
     mode === 'style_research'
-      ? `${lockedBriefNote}${segNote}${skillsNote}${historyNote}The user asked to create: "${message}". No reference image was provided yet. Use Google Search to look up strong visual, photography, lighting, or design references for this subject, study what makes them great, then present 3 or 4 crisp distinct style direction options as a short numbered list (bold name followed by a colon and 1 concise line covering lighting, palette, composition, and finish). Ask which style direction they want before generating. Enforce solid intentional colors (no muddy purple/neon gradients unless requested).`
+      ? `${lockedBriefNote}${segNote}${studioCtxNote}${skillsNote}${historyNote}The user asked to create: "${message}". No reference image was provided yet. Use web search to look up strong visual, photography, dynamic scene composition, lighting, or anime/art references for this exact subject (preserving every requested action like fighting/motion/conflict!). Present 3 or 4 crisp distinct scene + style direction options as a short numbered list (**Bold name**: lighting, dynamic pose/action, setting, palette, finish). Ask which option they want before generating. Enforce solid intentional colors (no muddy purple/neon gradients unless requested).`
       : mode === 'clarify'
-      ? `${lockedBriefNote}${segNote}${skillsNote}${historyNote}The user gave an incomplete or vague prompt: "${message}". Do NOT generate or edit yet. Ask 2 or 3 crisp, specific clarifying questions (covering exact target/object, mood/lighting, color palette, and whether to attach a reference or keep the original composition) AND offer 3 short clickable quick-direction options formatted as a numbered list (**Label**: short note).`
+      ? `${lockedBriefNote}${segNote}${skillsNote}${historyNote}${canvasContextPrefix}The user gave an incomplete or vague prompt: "${message}". Do NOT generate or edit yet. Ask 2 or 3 crisp, specific clarifying questions (covering exact target/object, mood/lighting, color palette, and whether to attach a reference or keep the original composition) AND offer 3 short clickable quick-direction options formatted as a numbered list (**Label**: short note).`
       : mode === 'decompose'
-      ? `${lockedBriefNote}${segNote}${skillsNote}${historyNote}Break this complex edit request into 2 to 5 atomic requirements so each one can be validated and executed cleanly without blindly regenerating the whole image: "${message}". Reply ONLY with valid JSON matching: {"requirements":[{"id":"req_1","label":"short description","strategy":"manual_surgical|generate_layer_artifact|segment_inpaint|global_edit","targetSegment":"optional segment name","artifactPrompt":"optional isolated object prompt if adding a new element"}]}`
+      ? `${lockedBriefNote}${segNote}${skillsNote}${historyNote}${canvasContextPrefix}Break this complex edit request into 2 to 5 atomic requirements so each one can be validated and executed cleanly without blindly regenerating the whole image: "${message}". Reply ONLY with valid JSON matching: {"requirements":[{"id":"req_1","label":"short description","strategy":"manual_surgical|generate_layer_artifact|segment_inpaint|global_edit","targetSegment":"optional segment name","artifactPrompt":"optional isolated object prompt if adding a new element"}]}`
       : mode === 'multi_agent_plan'
-      ? `${lockedBriefNote}${segNote}${skillsNote}${historyNote}Coordinate a brief, crisp execution plan (max 6 short lines total) for: "${message}". Cover **Direction**, **Edit Plan** (favoring non-destructive layers/manual tools first), and **QA Checks**.`
-      : `${lockedBriefNote}${segNote}${skillsNote}${historyNote}${message || 'Analyze the attached image and suggest crisp editorial edits or generation directions.'}`;
+      ? `${lockedBriefNote}${segNote}${skillsNote}${historyNote}${canvasContextPrefix}Coordinate a brief, crisp execution plan (max 6 short lines total) for: "${message}". Cover **Direction**, **Edit Plan** (favoring non-destructive layers/manual tools first), and **QA Checks**.`
+      : `${lockedBriefNote}${segNote}${studioCtxNote}${skillsNote}${historyNote}${canvasContextPrefix}${message || 'Analyze the attached image and suggest crisp editorial edits or generation directions.'}`;
 
   inputBlocks.push({ type: 'text', text: textPrompt });
 
@@ -164,9 +228,32 @@ export async function POST(req: NextRequest) {
     .filter(Boolean)
     .join(' ');
 
+  const wantSearch = payload.enableSearch !== false && mode !== 'decompose' && mode !== 'clarify';
+  const task: LlmTaskKind =
+    mode === 'decompose'
+      ? 'decompose'
+      : mode === 'multi_agent_plan'
+      ? 'multi_agent_plan'
+      : mode === 'clarify'
+      ? 'clarify'
+      : mode === 'style_research' || wantSearch
+      ? 'search'
+      : 'chat';
+  const reasoningLevel = payload.thinkingLevel ?? (mode === 'chat' ? 'low' : 'medium');
+
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
+      let closed = false;
+      const safeEnqueue = (bytes: Uint8Array) => {
+        if (closed || req.signal.aborted) return;
+        try {
+          controller.enqueue(bytes);
+        } catch {
+          closed = true;
+        }
+      };
       const abortHandler = () => {
+        closed = true;
         try {
           controller.close();
         } catch {
@@ -176,31 +263,34 @@ export async function POST(req: NextRequest) {
       req.signal.addEventListener('abort', abortHandler, { once: true });
 
       // Flush SSE headers immediately so clients never sit on a silent buffer
-      controller.enqueue(new TextEncoder().encode(': connected\n\n'));
+      safeEnqueue(new TextEncoder().encode(': connected\n\n'));
 
-      let fullText = '';
-      let thinkingText = '';
       let interactionId: string | undefined;
-      const sources: SearchSourceItem[] = [];
-      const seenUrls = new Set<string>();
 
-      const openStream = async (useSearch: boolean) => {
-        return ai.interactions.create({
-          model: 'gemini-3.5-flash-lite',
-          input: inputBlocks,
-          system_instruction: systemInstruction,
-          previous_interaction_id: payload.previousInteractionId || undefined,
-          tools: useSearch ? [{ type: 'google_search' }] : undefined,
-          generation_config: {
-            thinking_level: payload.thinkingLevel ?? (mode === 'chat' ? 'low' : 'medium'),
-            thinking_summaries: 'auto',
-          },
-          stream: true,
-        });
-      };
+      const geminiRunner = async (callbacks?: LlmStreamCallbacks) => {
+        if (!isGeminiKeyConfigured()) {
+          throw new Error('GEMINI_API_KEY is not configured.');
+        }
+        let fullText = '';
+        let thinkingText = '';
+        const sources: SearchSourceItem[] = [];
+        const seenUrls = new Set<string>();
 
-      try {
-        const wantSearch = payload.enableSearch !== false;
+        const openStream = async (useSearch: boolean) => {
+          return ai.interactions.create({
+            model: 'gemini-3.5-flash-lite',
+            input: inputBlocks,
+            system_instruction: systemInstruction,
+            previous_interaction_id: payload.previousInteractionId || undefined,
+            tools: useSearch ? [{ type: 'google_search' }] : undefined,
+            generation_config: {
+              thinking_level: reasoningLevel,
+              thinking_summaries: 'auto',
+            },
+            stream: true,
+          });
+        };
+
         let interactionStream;
         if (wantSearch) {
           let searchTimer: ReturnType<typeof setTimeout> | undefined;
@@ -219,11 +309,9 @@ export async function POST(req: NextRequest) {
             const fallbackEligible =
               /429|too_many_requests|quota|RESOURCE_EXHAUSTED|SEARCH_TIMEOUT_OR_429/i.test(msg);
             if (fallbackEligible) {
-              controller.enqueue(
-                encodeSse('search', {
-                  status: 'unavailable',
-                  detail: 'Web search quota reached — continuing with real Gemini style analysis.',
-                })
+              callbacks?.onSearch?.(
+                'unavailable',
+                'Web search quota reached — continuing with real Gemini style analysis.'
               );
               interactionStream = await openStream(false);
             } else {
@@ -254,7 +342,7 @@ export async function POST(req: NextRequest) {
 
             if (deltaType === 'text' && typeof delta.text === 'string') {
               fullText += delta.text;
-              controller.enqueue(encodeSse('text', { text: delta.text }));
+              callbacks?.onText?.(delta.text);
             } else if (deltaType === 'thought_summary' || deltaType === 'thought') {
               const tChunk =
                 typeof delta.text === 'string'
@@ -264,17 +352,17 @@ export async function POST(req: NextRequest) {
                   : '';
               if (tChunk) {
                 thinkingText += tChunk;
-                controller.enqueue(encodeSse('thought', { text: tChunk }));
+                callbacks?.onThought?.(tChunk);
               }
             } else if (delta.content && typeof delta.content === 'object') {
               const c = delta.content as Record<string, unknown>;
               if (c.type === 'text' && typeof c.text === 'string') {
                 if (deltaType.includes('thought')) {
                   thinkingText += c.text;
-                  controller.enqueue(encodeSse('thought', { text: c.text }));
+                  callbacks?.onThought?.(c.text);
                 } else {
                   fullText += c.text;
-                  controller.enqueue(encodeSse('text', { text: c.text }));
+                  callbacks?.onText?.(c.text);
                 }
               }
             }
@@ -286,10 +374,10 @@ export async function POST(req: NextRequest) {
             const stepType = String(step.type ?? '');
             if (stepType === 'google_search_call') {
               const args = step.arguments ?? step.queries ?? step.query;
-              controller.enqueue(encodeSse('search', { status: 'searching', detail: args }));
+              callbacks?.onSearch?.('searching', args);
             } else if (stepType === 'google_search_result') {
               collectSourcesFromObj(step, sources, seenUrls);
-              controller.enqueue(encodeSse('search', { status: 'done', sources }));
+              callbacks?.onSearch?.('done', undefined, sources);
             } else if (stepType === 'thought' && Array.isArray(step.summary)) {
               const summaryText = step.summary
                 .filter((c): c is { type: string; text?: string } => Boolean(c && typeof c === 'object'))
@@ -298,7 +386,7 @@ export async function POST(req: NextRequest) {
                 .join('');
               if (summaryText && !thinkingText.includes(summaryText)) {
                 thinkingText += summaryText;
-                controller.enqueue(encodeSse('thought', { text: summaryText }));
+                callbacks?.onThought?.(summaryText);
               }
             }
             continue;
@@ -318,24 +406,66 @@ export async function POST(req: NextRequest) {
           }
         }
 
+        return {
+          text: fullText,
+          thinkingText,
+          sources,
+          model: 'gemini-3.5-flash-lite',
+        };
+      };
+
+      try {
+        const result = await runWithProviderFallback({
+          options: {
+            task,
+            preference,
+            systemInstruction,
+            prompt: textPrompt,
+            images: imageInputs,
+            reasoningLevel,
+            enableSearch: wantSearch,
+            outputSchema: mode === 'decompose' ? CODEX_DECOMPOSE_OUTPUT_SCHEMA : undefined,
+            maxTokens: mode === 'decompose' ? 1600 : 2048,
+            signal: req.signal,
+          },
+          stream: true,
+          responseFormatJson: mode === 'decompose',
+          callbacks: {
+            onThought: (delta) => safeEnqueue(encodeSse('thought', { text: delta })),
+            onText: (delta) => safeEnqueue(encodeSse('text', { text: delta })),
+            onSearch: (status, detail, sources) => {
+              if (status === 'done') {
+                safeEnqueue(encodeSse('search', { status, sources: sources ?? [] }));
+              } else {
+                safeEnqueue(encodeSse('search', { status, detail }));
+              }
+            },
+          },
+          geminiRunner,
+        });
+
         const styleOptions =
-          mode === 'style_research' || mode === 'clarify' ? extractStyleOptions(fullText) : [];
-        controller.enqueue(
+          mode === 'style_research' || mode === 'clarify' ? extractStyleOptions(result.text) : [];
+        safeEnqueue(
           encodeSse('done', {
             interactionId,
-            fullText,
-            thinkingText,
-            sources,
+            fullText: result.text,
+            thinkingText: result.thinkingText,
+            sources: result.sources,
             styleOptions,
+            provider: result.provider,
+            model: result.model,
+            fallbackUsed: result.fallbackUsed,
           })
         );
       } catch (err) {
         if (!req.signal.aborted) {
           const errMsg = err instanceof Error ? err.message : 'Chat stream error.';
-          controller.enqueue(encodeSse('error', { error: errMsg }));
+          safeEnqueue(encodeSse('error', { error: errMsg }));
         }
       } finally {
         req.signal.removeEventListener('abort', abortHandler);
+        closed = true;
         try {
           controller.close();
         } catch {

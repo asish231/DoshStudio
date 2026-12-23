@@ -5,6 +5,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { decisionsAi, isGeminiKeyConfigured, parseDataUrl } from '@/lib/gemini';
 import {
   QUALITY_RUBRIC_LABELS,
+  allowsExplicitDuplicates,
+  combineArtifactReverifyVerdict,
   combineReviewVerdict,
   evaluateToolContract,
   type DecisionActionKind,
@@ -25,6 +27,7 @@ type RouteRequestBody = {
   selectedSegmentNames?: string[];
   userConfirmedStyle?: boolean;
   recentContext?: string;
+  studioContext?: Record<string, unknown>;
 };
 
 type ReviewRequestBody = {
@@ -36,6 +39,7 @@ type ReviewRequestBody = {
   protectedSSIM?: number;
   iteration?: number;
   maxIterations?: number;
+  activeContract?: string[];
 };
 
 type ContractCheckRequestBody = {
@@ -51,6 +55,31 @@ type ContractCheckRequestBody = {
   hasCanvasImage?: boolean;
   hasSelectedSegment?: boolean;
   selectedSegmentNames?: string[];
+};
+
+type WorldReviewRequestBody = {
+  mode: 'world_review';
+  masterImageUrl: string;
+  candidateImageUrl: string;
+  settingName: string;
+  architecture: string;
+  lightingLock: string;
+  entities: Array<{ name: string; role?: string; identityNotes: string; worldPosition: string }>;
+  contractRules: string[];
+  cameraLabel: string;
+  cameraPlacement: string;
+  allowDuplicates?: boolean;
+};
+
+type ArtifactReverifyRequestBody = {
+  mode: 'artifact_reverify';
+  artifactImageUrl: string;
+  sceneContextImageUrl?: string;
+  artifactLabel: string;
+  prompt: string;
+  activeContract?: string[];
+  existingEntities?: string[];
+  allowDuplicates?: boolean;
 };
 
 async function resolveImageForDecision(
@@ -101,7 +130,257 @@ export async function POST(req: NextRequest) {
     const body = (await req.json()) as
       | RouteRequestBody
       | ReviewRequestBody
-      | ContractCheckRequestBody;
+      | ContractCheckRequestBody
+      | WorldReviewRequestBody
+      | ArtifactReverifyRequestBody;
+
+    if (body.mode === 'artifact_reverify') {
+      const artParsed = await resolveImageForDecision(body.artifactImageUrl ?? '');
+      if (!artParsed) {
+        return NextResponse.json(
+          { error: 'A valid artifact image is required for re-verification.' },
+          { status: 400 }
+        );
+      }
+      const sceneParsed = body.sceneContextImageUrl
+        ? await resolveImageForDecision(body.sceneContextImageUrl)
+        : null;
+      const allowDup = Boolean(body.allowDuplicates) || allowsExplicitDuplicates(body.prompt ?? '');
+      const inputBlocks: Array<
+        | { type: 'text'; text: string }
+        | { type: 'image'; data: string; mime_type: string; resolution: 'low' | 'medium' }
+      > = [
+        {
+          type: 'text',
+          text:
+            JSON.stringify({
+              task: 'Re-verify this newly generated artifact against the user request, active scene context, and entity singularity rule (no duplicate copy of an existing unique character unless explicitly requested).',
+              artifactLabel: body.artifactLabel,
+              userRequest: body.prompt,
+              activeContract: body.activeContract ?? [],
+              existingEntities: body.existingEntities ?? [],
+              duplicatesAllowed: allowDup,
+            }) + '\n',
+        },
+      ];
+      if (sceneParsed) {
+        inputBlocks.push(
+          { type: 'text', text: 'ACTIVE SCENE CONTEXT (existing canvas):\n' },
+          { type: 'image', data: sceneParsed.base64, mime_type: sceneParsed.mimeType, resolution: 'low' }
+        );
+      }
+      inputBlocks.push(
+        { type: 'text', text: '\nGENERATED ARTIFACT TO RE-VERIFY:\n' },
+        { type: 'image', data: artParsed.base64, mime_type: artParsed.mimeType, resolution: 'medium' }
+      );
+
+      const res = await decisionsAi.decisions.create({
+        model: 'gemini-decision-2',
+        input: inputBlocks,
+        questions: {
+          matches_artifact_context: {
+            type: 'noul',
+            instructions: 'Does this artifact accurately depict the requested object/element and fit the visual style and context of the active scene?',
+            criteria: {
+              true_description: 'Right object/subject, right style, coherent proportions and lighting context.',
+              false_description: 'Wrong object, mismatched style/universe, or misses the prompt.',
+            },
+          },
+          no_duplicate_of_scene: {
+            type: 'noul',
+            instructions: allowDup
+              ? 'Is the object rendered cleanly as requested (duplicates allowed by user)?'
+              : 'Does the artifact avoid cloning itself twice AND avoid duplicating a unique fighter/character already listed in existingEntities or visible on the active canvas?',
+            criteria: {
+              true_description: 'Exactly one distinct artifact instance; zero accidental clones or repeated unique characters.',
+              false_description: 'Contains two copies of the object or accidentally recreates an already-present unique character/fighter.',
+            },
+          },
+          clean_isolation: {
+            type: 'noul',
+            instructions: 'Is the artifact cleanly framed, fully visible, and easy to composite onto the canvas without cut-off limbs/edges or distracting extra junk?',
+            criteria: {
+              true_description: 'Single crisp cutout-ready object centered with clean edges.',
+              false_description: 'Cropped awkwardly, messy extra props, or garbled background.',
+            },
+          },
+          quality_score: {
+            type: 'score',
+            instructions: 'Rate the craft quality of this artifact.',
+            criteria: [...QUALITY_RUBRIC_LABELS],
+          },
+          detected_issue: {
+            type: 'choice',
+            instructions: 'Identify the single biggest issue with this artifact, if any.',
+            criteria: {
+              none: 'Clean, accurate, unique, and ready for compositing.',
+              duplicate_entity: 'Cloned/duplicated object or recreates an existing unique scene character.',
+              context_mismatch: 'Wrong subject, universe, or style relative to the prompt/scene.',
+              cluttered_edges: 'Extra unwanted props, ground clutter, or cut-off silhouette.',
+              artifacts_blur: 'Blurry, warped, or anatomically broken details.',
+            },
+          },
+        },
+      });
+      const ans = res.answers;
+      const artifactVerdict = combineArtifactReverifyVerdict({
+        matchesContextProb:
+          ans?.matches_artifact_context?.type === 'noul' ? ans.matches_artifact_context.noul : 0.5,
+        singletonCleanProb:
+          ans?.no_duplicate_of_scene?.type === 'noul' ? ans.no_duplicate_of_scene.noul : 0.5,
+        cleanIsolationProb:
+          ans?.clean_isolation?.type === 'noul' ? ans.clean_isolation.noul : 0.5,
+        qualityScore: ans?.quality_score?.type === 'score' ? ans.quality_score.score : 2,
+        detectedIssue: (ans?.detected_issue?.type === 'choice'
+          ? ans.detected_issue.choice
+          : 'none') as 'none' | 'duplicate_entity' | 'context_mismatch' | 'cluttered_edges' | 'artifacts_blur',
+        artifactLabel: body.artifactLabel,
+        existingEntities: body.existingEntities,
+      });
+      return NextResponse.json({ artifactVerdict });
+    }
+
+    if (body.mode === 'world_review') {
+      const [masterParsed, candParsed] = await Promise.all([
+        resolveImageForDecision(body.masterImageUrl ?? ''),
+        resolveImageForDecision(body.candidateImageUrl ?? ''),
+      ]);
+      if (!masterParsed || !candParsed) {
+        return NextResponse.json(
+          { error: 'Valid master and candidate images are required for world review.' },
+          { status: 400 }
+        );
+      }
+      const allowDup =
+        Boolean(body.allowDuplicates) ||
+        allowsExplicitDuplicates(`${body.cameraLabel} ${body.cameraPlacement}`);
+      const characterNames = (body.entities ?? [])
+        .filter((e) => !e.role || e.role === 'character')
+        .map((e) => e.name);
+      const result = await decisionsAi.decisions.create({
+        model: 'gemini-decision-2',
+        input: [
+          {
+            type: 'text',
+            text:
+              JSON.stringify({
+                task: 'Audit whether CANDIDATE CAMERA SHOT stays faithful to MASTER WORLD ANCHOR, satisfies the requested camera placement/POV, keeps locked character identities, AND strictly prevents ANY unique fighter/character (e.g. Fighter A or Fighter B in the arena) from appearing TWICE or being cloned into the spectator audience/background.',
+                settingName: body.settingName,
+                architecture: body.architecture,
+                lightingLock: body.lightingLock,
+                lockedCharacters: characterNames,
+                entities: body.entities,
+                contractRules: body.contractRules,
+                requestedCamera: `${body.cameraLabel}: ${body.cameraPlacement}`,
+                duplicatesAllowed: allowDup,
+              }) + '\n',
+          },
+          { type: 'text', text: 'MASTER WORLD ANCHOR:\n' },
+          { type: 'image', data: masterParsed.base64, mime_type: masterParsed.mimeType, resolution: 'low' },
+          { type: 'text', text: '\nCANDIDATE CAMERA SHOT:\n' },
+          { type: 'image', data: candParsed.base64, mime_type: candParsed.mimeType, resolution: 'medium' },
+        ],
+        questions: {
+          world_geometry_match: {
+            type: 'noul',
+            instructions: 'Does the candidate shot depict the same physical world/hall/architecture and lighting direction as the master anchor from a believable 3D viewpoint?',
+            criteria: {
+              true_description: 'Consistent hall/arena layout, lighting, palette, and art style.',
+              false_description: 'Contradictory architecture, flat generic backdrop, or mismatched art style.',
+            },
+          },
+          character_identity_match: {
+            type: 'noul',
+            instructions: 'Do the fighters/characters keep the exact same hair, faces, outfits, and colors as the master reference?',
+            criteria: {
+              true_description: 'Character designs, faces, hair, and clothing match consistently.',
+              false_description: 'Swapped/distorted face, wrong hair color/style, or wrong outfit.',
+            },
+          },
+          camera_pov_match: {
+            type: 'noul',
+            instructions: 'Does the candidate shot genuinely fulfill the requested camera placement/POV (e.g. seated shocked spectators looking at the fighters)?',
+            criteria: {
+              true_description: 'Exact POV/angle and foreground framing requested.',
+              false_description: 'Same angle as before or missing requested POV perspective.',
+            },
+          },
+          entity_singularity: {
+            type: 'noul',
+            instructions: allowDup
+              ? 'Are the requested character duplicates clearly rendered?'
+              : `Scan the ENTIRE image carefully, especially ALL foreground and bottom/side spectator seats row by row AND the center arena. Count how many times each locked character (${characterNames.join(', ') || 'Fighter A, Fighter B'}) appears by matching head shape, hair, cape, robe, or colors. Does EVERY locked character appear AT MOST ONCE?`,
+            criteria: {
+              true_description: 'Count is 0 or 1 for every locked fighter/deity; zero lookalikes sitting in the spectator stands.',
+              false_description: 'Count is 2 or more for ANY locked fighter/deity (e.g., Zeno or Goku appearing both in the arena AND seated in the crowd/foreground).',
+            },
+          },
+          audience_separation: {
+            type: 'noul',
+            instructions: 'If spectators/crowd/audience are visible, are they completely distinct characters from the combatants/main deities fighting in the arena?',
+            criteria: {
+              true_description: 'Spectators are distinct bystanders; no combatant or main deity is copied into the audience.',
+              false_description: 'One or more arena combatants/deities look cloned or seated among the audience.',
+            },
+          },
+          quality_score: {
+            type: 'score',
+            instructions: 'Rate overall visual craft and coherence of this shot.',
+            criteria: [...QUALITY_RUBRIC_LABELS],
+          },
+          weakest_entity: {
+            type: 'choice',
+            instructions: 'If anything needs refinement, pick the single weakest aspect (prioritize duplicate_entity if any character appears twice).',
+            criteria: {
+              none: 'Consistent, accurate, unique entities, and high craft.',
+              duplicate_entity: 'A locked fighter/deity/character appears more than once (e.g. cloned in the audience/crowd/background).',
+              camera_angle: 'POV or foreground/background placement missed.',
+              character_face: 'A character face, hair, or identity drifted from master.',
+              world_architecture: 'Arena/room geometry contradicts the establishing anchor.',
+              lighting_mismatch: 'Lighting direction or palette broke continuity.',
+              action_pose: 'Action/conflict pose is too static or wrong.',
+            },
+          },
+        },
+      });
+      const ans = result.answers;
+      const worldProb = ans?.world_geometry_match?.type === 'noul' ? ans.world_geometry_match.noul : 0.5;
+      const idProb = ans?.character_identity_match?.type === 'noul' ? ans.character_identity_match.noul : 0.5;
+      const povProb = ans?.camera_pov_match?.type === 'noul' ? ans.camera_pov_match.noul : 0.5;
+      const singProb = ans?.entity_singularity?.type === 'noul' ? ans.entity_singularity.noul : 0.5;
+      const audProb = ans?.audience_separation?.type === 'noul' ? ans.audience_separation.noul : 0.5;
+      const qScore = ans?.quality_score?.type === 'score' ? ans.quality_score.score : 2;
+      const score = Math.round(Math.max(0, Math.min(100, (qScore / 4) * 100)));
+      const rawWeakest = ans?.weakest_entity?.type === 'choice' ? ans.weakest_entity.choice : 'none';
+      const duplicateDetected =
+        !allowDup && (rawWeakest === 'duplicate_entity' || singProb < 0.65 || audProb < 0.6);
+      const weakest = duplicateDetected ? 'duplicate_entity' : rawWeakest;
+      const passed =
+        !duplicateDetected &&
+        worldProb >= 0.6 &&
+        idProb >= 0.6 &&
+        povProb >= 0.6 &&
+        score >= 70;
+      const stats = `World ${Math.round(worldProb * 100)}% · ID ${Math.round(idProb * 100)}% · POV ${Math.round(povProb * 100)}% · Unique ${Math.round(singProb * 100)}%`;
+      return NextResponse.json({
+        worldVerdict: {
+          score,
+          worldMatchProb: Number(worldProb.toFixed(3)),
+          identityMatchProb: Number(idProb.toFixed(3)),
+          povMatchProb: Number(povProb.toFixed(3)),
+          singularityProb: Number(singProb.toFixed(3)),
+          audienceSepProb: Number(audProb.toFixed(3)),
+          duplicateDetected,
+          weakestEntity: weakest,
+          contractPassed: passed,
+          reviewNote: passed
+            ? `Passed: ${stats}`
+            : duplicateDetected
+            ? `Duplicate entity blocked: ${stats}`
+            : `Needs refine (${weakest.replace(/_/g, ' ')}): ${stats}`,
+        },
+      });
+    }
 
     if (body.mode === 'contract_check') {
       const reqs = Array.isArray(body.requirements) ? body.requirements.slice(0, 6) : [];
@@ -201,8 +480,9 @@ export async function POST(req: NextRequest) {
         {
           type: 'text',
           text: JSON.stringify({
-            task: 'Evaluate the newly generated/edited image against the user request and previous image (if provided).',
+            task: 'Evaluate the newly generated/edited image against the user request, locked requirement contract, and previous image (if provided).',
             userRequest: body.prompt,
+            activeContract: body.activeContract ?? [],
             isEdit,
             protectedSSIM: body.protectedSSIM ?? null,
           }) + '\n',
@@ -227,7 +507,7 @@ export async function POST(req: NextRequest) {
           type: 'image',
           data: newParsed.base64,
           mime_type: newParsed.mimeType,
-          resolution: 'low',
+          resolution: 'medium',
         }
       );
 
@@ -237,10 +517,18 @@ export async function POST(req: NextRequest) {
         questions: {
           meets_request: {
             type: 'noul',
-            instructions: 'Does the new image accurately satisfy the user request with intentional, clean visual quality?',
+            instructions: 'Does the new image accurately satisfy the user request AND every item in activeContract (especially dynamic actions like fighting/motion rather than calmly standing or smiling)?',
             criteria: {
-              true_description: 'Requested subject, color, edit, or style is clearly visible and accurate.',
-              false_description: 'Missing requested changes, wrong subject, muddy colors, or major defects.',
+              true_description: 'Every contract requirement, requested subject, action/pose, color, or edit is clearly depicted with crisp quality.',
+              false_description: 'Missing requested action (e.g. standing still instead of fighting), wrong character/subject, muddy colors, or major defects.',
+            },
+          },
+          contract_action_match: {
+            type: 'noul',
+            instructions: 'If activeContract specifies an action, pose, conflict, or concrete visual requirement, is it unmistakably visible right now?',
+            criteria: {
+              true_description: 'Action/conflict/pose visibly matches every contract requirement.',
+              false_description: 'Static/passive pose, missing conflict, or missed requirement.',
             },
           },
           identity_preserved: {
@@ -253,6 +541,16 @@ export async function POST(req: NextRequest) {
               false_description: 'Face changed, distorted anatomy, extra limbs, or posture drifted.',
             },
           },
+          no_duplicate_entities: {
+            type: 'noul',
+            instructions: allowsExplicitDuplicates(body.prompt ?? '')
+              ? 'Are the requested duplicate/cloned characters rendered clearly?'
+              : 'Check the entire frame including any audience, crowd, foreground, and background. Does every unique named fighter/character appear AT MOST ONCE with zero cloned copies sitting in the stands or duplicated elsewhere?',
+            criteria: {
+              true_description: 'Every unique character appears at most once; spectators/crowd are distinct background characters.',
+              false_description: 'A fighter/character appears twice (e.g. Fighter A or B cloned in the audience or background).',
+            },
+          },
           quality_score: {
             type: 'score',
             instructions: 'Rate the overall visual craft and clarity of the new image from broken to magazine-grade.',
@@ -263,6 +561,7 @@ export async function POST(req: NextRequest) {
             instructions: 'What is the single biggest issue in the new image, if any?',
             criteria: {
               none: 'Clean output with no significant visual flaw.',
+              duplicate_entity: 'A unique character/fighter/deity appears duplicated or cloned inside the audience/crowd/background.',
               identity_drift: 'Face, identity, or body pose shifted unnaturally from the previous image.',
               prompt_mismatch: 'Key requested object, color, or instruction was missed or wrong.',
               artifacts_blur: 'Blurry regions, distorted anatomy, weird text, or generative artifacts.',
@@ -293,14 +592,26 @@ export async function POST(req: NextRequest) {
       }
 
       const meetsAns = answers.meets_request;
+      const contractAns = answers.contract_action_match;
       const idAns = answers.identity_preserved;
+      const dupAns = answers.no_duplicate_entities;
       const qualAns = answers.quality_score;
       const issueAns = answers.detected_issue;
       const nextAns = answers.next_action;
+      const rawMeets = meetsAns?.type === 'noul' ? meetsAns.noul : 0.5;
+      const contractProb =
+        Array.isArray(body.activeContract) && body.activeContract.length > 0 && contractAns?.type === 'noul'
+          ? contractAns.noul
+          : rawMeets;
+      const noDupProb =
+        !allowsExplicitDuplicates(body.prompt ?? '') && dupAns?.type === 'noul'
+          ? dupAns.noul
+          : 1;
 
       const verdict = combineReviewVerdict({
-        meetsRequestProb: meetsAns?.type === 'noul' ? meetsAns.noul : 0.5,
+        meetsRequestProb: Math.min(rawMeets, contractProb),
         identityProb: idAns?.type === 'noul' ? idAns.noul : 0.5,
+        noDuplicateProb: noDupProb,
         qualityScore: qualAns?.type === 'score' ? qualAns.score : 2,
         detectedIssue: (issueAns?.type === 'choice'
           ? issueAns.choice
@@ -333,6 +644,7 @@ export async function POST(req: NextRequest) {
       selectedSegmentNames: body.selectedSegmentNames ?? [],
       userConfirmedStyle: Boolean(body.userConfirmedStyle),
       recentContext: (body.recentContext ?? '').slice(-800),
+      studioContext: body.studioContext ?? null,
     };
 
     const result = await decisionsAi.decisions.create({
@@ -414,8 +726,12 @@ export async function POST(req: NextRequest) {
             relight_image: 'Apply directional soft-light overlay preserving face.',
             color_grade: 'Apply grayscale or non-destructive color look.',
             auto_segment: 'Detect and segment image parts into silhouette layers.',
-            image_edit: 'Generative edit on an existing image.',
-            text_to_image: 'Generate a new image from scratch.',
+            layer_adjust: 'Edit an individual layer directly (drop shadow, contrast, brightness, saturation, blur, opacity, visibility, blend mode).',
+            add_text: 'Add or style an editable text layer on the canvas (content, bold, size, color, shadow).',
+            smart_crop: 'Crop or reframe the canvas image using AI smart crop.',
+            canvas_adjust: 'Adjust global contrast, brightness, exposure, saturation, warmth, grain, or vignette.',
+            image_edit: 'Generative edit on an existing image (or inserting a new element on top of the scene).',
+            text_to_image: 'Generate a brand new image from scratch when canvas is blank.',
           },
         },
         recommended_t2i_model: {

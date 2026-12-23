@@ -1,3 +1,4 @@
+import type { ResolvedLlmProvider } from './llm-providers';
 import type { SearchSourceItem, StudioChatSession } from './types';
 
 export interface ChatStreamCallbacks {
@@ -10,6 +11,9 @@ export interface ChatStreamCallbacks {
     thinkingText: string;
     sources: SearchSourceItem[];
     styleOptions: string[];
+    provider?: ResolvedLlmProvider;
+    model?: string;
+    fallbackUsed?: boolean;
   }) => void;
   onError?: (error: string) => void;
 }
@@ -61,6 +65,12 @@ export async function consumeStudioChatStream(
         thinkingText: typeof parsed.thinkingText === 'string' ? parsed.thinkingText : '',
         sources: Array.isArray(parsed.sources) ? (parsed.sources as SearchSourceItem[]) : [],
         styleOptions: Array.isArray(parsed.styleOptions) ? (parsed.styleOptions as string[]) : [],
+        provider:
+          parsed.provider === 'codex' || parsed.provider === 'asi-ultra' || parsed.provider === 'gemini'
+            ? parsed.provider
+            : undefined,
+        model: typeof parsed.model === 'string' ? parsed.model : undefined,
+        fallbackUsed: typeof parsed.fallbackUsed === 'boolean' ? parsed.fallbackUsed : undefined,
       });
     } else if (eventName === 'error') {
       callbacks.onError?.(typeof parsed.error === 'string' ? parsed.error : 'Stream error.');

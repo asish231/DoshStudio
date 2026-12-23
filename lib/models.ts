@@ -1,4 +1,4 @@
-import type { AspectRatio } from './types';
+import type { AspectRatio, QualityPreset } from './types';
 
 export type TextToImageModelId =
   | 'fal-ai/flux/schnell'
@@ -133,4 +133,70 @@ export function aspectRatioToFalSize(ratio: AspectRatio): string {
     case 'custom':
     default: return 'square_hd';
   }
+}
+
+export function qualityPresetToNanoResolution(preset?: QualityPreset | string): '0.5K' | '1K' | '2K' | '4K' {
+  switch (preset) {
+    case 'draft': return '0.5K';
+    case '2k': return '2K';
+    case '4k': return '4K';
+    case 'standard':
+    case 'high':
+    default: return '1K';
+  }
+}
+
+export function qualityPresetToGptQuality(preset?: QualityPreset | string): 'low' | 'medium' | 'high' {
+  switch (preset) {
+    case 'draft': return 'low';
+    case 'standard': return 'medium';
+    case 'high':
+    case '2k':
+    case '4k':
+    default: return 'high';
+  }
+}
+
+/**
+ * Builds model-specific fal.run payloads matching each endpoint's schema:
+ * - google/nano-banana-2.1*: `aspect_ratio` + `resolution` (+ `image_urls` on edit)
+ * - openai/gpt-image-2*: `image_size` + `quality` (+ `image_urls` on edit)
+ * - fal-ai/flux/*: `image_size` + `num_inference_steps` + `num_images`
+ */
+export function buildFalRequestPayload(params: {
+  model: StudioModelId;
+  prompt: string;
+  mode: 'text_to_image' | 'image_edit';
+  aspectRatio?: AspectRatio;
+  qualityPreset?: QualityPreset | string;
+  imageUrls?: string[];
+}): Record<string, unknown> {
+  const ratio = params.aspectRatio ?? '16:9';
+  const payload: Record<string, unknown> = {
+    prompt: params.prompt,
+  };
+
+  if (params.model.startsWith('google/nano-banana-2.1')) {
+    payload.aspect_ratio = ratio === 'custom' ? 'auto' : ratio;
+    payload.resolution = qualityPresetToNanoResolution(params.qualityPreset);
+  } else if (params.model.startsWith('openai/gpt-image-2')) {
+    payload.image_size = aspectRatioToFalSize(ratio);
+    payload.quality = qualityPresetToGptQuality(params.qualityPreset);
+  } else if (params.model === 'fal-ai/flux/schnell') {
+    payload.image_size = aspectRatioToFalSize(ratio);
+    payload.num_inference_steps = 4;
+    payload.num_images = 1;
+  } else if (params.model === 'fal-ai/flux/dev') {
+    payload.image_size = aspectRatioToFalSize(ratio);
+    payload.num_inference_steps = 28;
+    payload.num_images = 1;
+  } else {
+    payload.image_size = aspectRatioToFalSize(ratio);
+  }
+
+  if (params.mode === 'image_edit' && params.imageUrls && params.imageUrls.length > 0) {
+    payload.image_urls = params.imageUrls;
+  }
+
+  return payload;
 }

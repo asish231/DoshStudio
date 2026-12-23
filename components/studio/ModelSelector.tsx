@@ -1,55 +1,29 @@
 /**
  * Dodo studio — Copyright (c) 2026 Asish Kumar Sharma. All rights reserved.
+ *
+ * Borderless inline Image Model trigger & clean flat menu using official model marks.
  */
 'use client';
 
 import React, { useEffect, useRef, useState } from 'react';
-import { Aperture, Banana, Check, ChevronDown, Cpu, Wand2, Zap } from 'lucide-react';
+import { Check, ChevronDown } from 'lucide-react';
+import type { ImageGenAvailability } from '@/lib/llm-providers';
 import type { ModelIconKey, StudioModelId, StudioModelSpec } from '@/lib/models';
+import { ClayModelBadge } from './ClayIcon';
 
 interface ModelSelectorProps {
   modeLabel: string;
   models: ReadonlyArray<StudioModelSpec<StudioModelId>>;
   value: StudioModelId | 'auto';
   onChange: (modelId: StudioModelId | 'auto') => void;
+  imageGenAvailability?: ImageGenAvailability | null;
   placement?: 'up' | 'down';
   compact?: boolean;
   allowAuto?: boolean;
 }
 
-export function ModelIcon({
-  iconKey,
-  className = 'h-3.5 w-3.5',
-}: {
-  iconKey: ModelIconKey;
-  className?: string;
-}) {
-  switch (iconKey) {
-    case 'banana':
-      return <Banana className={className} />;
-    case 'sparkles':
-      return <Cpu className={className} />;
-    case 'zap':
-      return <Zap className={className} />;
-    case 'aperture':
-      return <Aperture className={className} />;
-  }
-}
-
-function getIconBadgeTone(iconKey: ModelIconKey, selected: boolean): string {
-  if (selected) {
-    return 'bg-[#111111] text-white';
-  }
-  switch (iconKey) {
-    case 'banana':
-      return 'bg-[#FEF3C7] text-[#92400E]';
-    case 'sparkles':
-      return 'bg-[#F2F2F3] text-[#111111]';
-    case 'zap':
-      return 'bg-[#E0F2FE] text-[#0369A1]';
-    case 'aperture':
-      return 'bg-[#E4E4E7] text-[#18181B]';
-  }
+export function ModelIcon({ iconKey }: { iconKey: ModelIconKey }) {
+  return <ClayModelBadge iconKey={iconKey} size="sm" bare />;
 }
 
 export default function ModelSelector({
@@ -57,6 +31,7 @@ export default function ModelSelector({
   models,
   value,
   onChange,
+  imageGenAvailability,
   placement = 'up',
   compact = false,
   allowAuto = false,
@@ -85,6 +60,14 @@ export default function ModelSelector({
     };
   }, [open]);
 
+  const backendLabel = imageGenAvailability
+    ? imageGenAvailability.activeBackend === 'fal-ai'
+      ? 'fal.ai ready'
+      : imageGenAvailability.activeBackend === 'fai-gensdk'
+      ? 'FAI SDK ready'
+      : 'No key set'
+    : null;
+
   return (
     <div ref={containerRef} className="relative">
       <button
@@ -92,29 +75,18 @@ export default function ModelSelector({
         onClick={() => setOpen((v) => !v)}
         aria-haspopup="listbox"
         aria-expanded={open}
-        aria-label="Select model"
-        className={`flex h-7 items-center gap-1.5 rounded-lg border border-[#E5E5E7] bg-white px-2 text-[11px] font-medium text-[#111111] transition-colors hover:border-[#D1D1D6] hover:bg-[#F7F7F8] ${
-          compact ? 'max-w-[130px]' : ''
-        }`}
+        aria-label={`Select ${modeLabel.toLowerCase()}`}
+        data-testid="image-model-selector-btn"
+        className={`flex h-7 items-center gap-1.5 rounded-full px-2 text-[12px] font-medium text-[#111111] transition-colors hover:bg-[#F2F2F4] ${
+          open ? 'bg-[#F2F2F4]' : ''
+        } ${compact ? 'max-w-[172px]' : ''}`}
       >
-        <span
-          className={`flex h-4 w-4 shrink-0 items-center justify-center rounded ${
-            isAuto
-              ? 'bg-[#111111] text-white'
-              : getIconBadgeTone(selected!.iconKey, false)
-          }`}
-        >
-          {isAuto ? (
-            <Wand2 className="h-2.5 w-2.5" />
-          ) : (
-            <ModelIcon iconKey={selected!.iconKey} className="h-3 w-3" />
-          )}
-        </span>
+        <ClayModelBadge iconKey={isAuto ? 'auto' : selected!.iconKey} size="xs" bare />
         <span className="truncate whitespace-nowrap">
           {isAuto ? 'Auto' : selected!.shortName}
         </span>
         <ChevronDown
-          className={`h-3 w-3 shrink-0 text-[#71717A] transition-transform duration-150 ${
+          className={`h-3.5 w-3.5 shrink-0 text-[#5F6368] transition-transform duration-150 ${
             open ? 'rotate-180' : ''
           }`}
         />
@@ -124,13 +96,10 @@ export default function ModelSelector({
         <div
           role="listbox"
           aria-label={`${modeLabel} models`}
-          className={`absolute right-0 z-50 w-[280px] overflow-hidden rounded-xl border border-[#E5E5E7] bg-white p-1.5 shadow-[0_12px_32px_rgba(0,0,0,0.12)] ${
-            placement === 'up' ? 'bottom-full mb-14' : 'top-full mt-1.5'
+          className={`absolute right-0 z-50 w-[248px] rounded-2xl border border-[#ECECEF] bg-white p-1.5 shadow-[0_12px_32px_rgba(0,0,0,0.1)] ${
+            placement === 'up' ? 'bottom-full mb-2' : 'top-full mt-1.5'
           }`}
         >
-          <div className="px-2.5 py-1.5 text-[11px] font-medium text-[#71717A]">
-            {modeLabel}
-          </div>
           <div className="space-y-0.5">
             {allowAuto && (
               <button
@@ -141,19 +110,15 @@ export default function ModelSelector({
                   onChange('auto');
                   setOpen(false);
                 }}
-                className={`flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-left transition-colors ${
-                  isAuto ? 'bg-[#F2F2F3]' : 'hover:bg-[#F7F7F8]'
-                }`}
+                className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[#F5F5F7]"
               >
-                <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#111111] text-white">
-                  <Wand2 className="h-3.5 w-3.5" />
-                </span>
+                <ClayModelBadge iconKey="auto" size="sm" bare />
                 <div className="min-w-0 flex-1">
-                  <div className="truncate text-[12px] font-semibold text-[#111111]">
-                    Auto (Decision 2)
+                  <div className="truncate text-[12.5px] font-medium text-[#111111]">
+                    Auto
                   </div>
-                  <div className="truncate text-[11px] text-[#71717A]">
-                    Pick best model automatically
+                  <div className="truncate text-[10.5px] text-[#5F6368]">
+                    Decision 2 picks best model
                   </div>
                 </div>
                 {isAuto && <Check className="h-3.5 w-3.5 shrink-0 text-[#111111]" />}
@@ -171,23 +136,14 @@ export default function ModelSelector({
                     onChange(model.id);
                     setOpen(false);
                   }}
-                  className={`flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-left transition-colors ${
-                    isSelected ? 'bg-[#F2F2F3]' : 'hover:bg-[#F7F7F8]'
-                  }`}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[#F5F5F7]"
                 >
-                  <span
-                    className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ${getIconBadgeTone(
-                      model.iconKey,
-                      isSelected
-                    )}`}
-                  >
-                    <ModelIcon iconKey={model.iconKey} className="h-3.5 w-3.5" />
-                  </span>
+                  <ClayModelBadge iconKey={model.iconKey} size="sm" bare />
                   <div className="min-w-0 flex-1">
-                    <div className="truncate text-[12px] font-semibold text-[#111111]">
+                    <div className="truncate text-[12.5px] font-medium text-[#111111]">
                       {model.shortName}
                     </div>
-                    <div className="truncate text-[11px] text-[#71717A]">
+                    <div className="truncate text-[10.5px] text-[#5F6368]">
                       {model.description}
                     </div>
                   </div>
@@ -196,6 +152,11 @@ export default function ModelSelector({
               );
             })}
           </div>
+          {backendLabel && (
+            <div className="mt-1 border-t border-[#F0F0F2] px-2.5 py-1.5 text-[10.5px] text-[#5F6368]">
+              Backend: <span className="font-medium text-[#111111]">{backendLabel}</span>
+            </div>
+          )}
         </div>
       )}
     </div>

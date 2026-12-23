@@ -19,6 +19,10 @@ export type DecisionRecommendedTool =
   | 'relight_image'
   | 'color_grade'
   | 'auto_segment'
+  | 'layer_adjust'
+  | 'add_text'
+  | 'smart_crop'
+  | 'canvas_adjust'
   | 'image_edit'
   | 'text_to_image';
 
@@ -38,6 +42,7 @@ export type DecisionReviewAction =
 export type DecisionDetectedIssue =
   | 'none'
   | 'identity_drift'
+  | 'duplicate_entity'
   | 'prompt_mismatch'
   | 'artifacts_blur'
   | 'bad_lighting_color'
@@ -72,6 +77,8 @@ export interface ReviewDecisionResult {
   meetsRequestProb: number;
   identityPreserved: boolean;
   identityProb: number;
+  noDuplicateProb?: number;
+  duplicateDetected?: boolean;
   qualityScore: number; // 0..4 expected index
   qualityNormalized: number; // 0..100
   qualityLabel: string;
@@ -80,6 +87,19 @@ export interface ReviewDecisionResult {
   nextAction: DecisionReviewAction;
   nextActionConfidence: number;
   reason: string;
+  model: 'gemini-decision-2';
+}
+
+export interface ArtifactReverifyResult {
+  passed: boolean;
+  score: number; // 0..100
+  matchesContextProb: number;
+  singletonCleanProb: number;
+  cleanIsolationProb: number;
+  duplicateDetected: boolean;
+  detectedIssue: 'none' | 'duplicate_entity' | 'context_mismatch' | 'cluttered_edges' | 'artifacts_blur';
+  reason: string;
+  repairInstruction: string;
   model: 'gemini-decision-2';
 }
 
@@ -144,9 +164,71 @@ export function isShortConfirmationReply(prompt: string): boolean {
   return false;
 }
 
+export function allowsExplicitDuplicates(prompt: string): boolean {
+  return /\b(clone|clones|cloned|twin|twins|duplicate|duplicates|copies|multiple of the same|shadow clone|mirror copy)\b/i.test(
+    prompt
+  );
+}
+
+/**
+ * Builds a strict singleton exclusion instruction preventing unique characters/fighters
+ * from being cloned into the spectator crowd, audience, or background.
+ */
+export function buildSingletonExclusionInstruction(
+  entityNames: string[],
+  options?: { allowDuplicates?: boolean; audiencePresent?: boolean }
+): string {
+  const unique = Array.from(
+    new Set(entityNames.map((n) => n.trim()).filter((n) => n.length >= 2))
+  ).slice(0, 8);
+  if (unique.length === 0 || options?.allowDuplicates) return '';
+  const list = unique.join(', ');
+  const crowdClause = options?.audiencePresent
+    ? ' Every spectator, judge, or audience member MUST be a completely distinct background character who does NOT look like, wear the outfit of, or copy any of those locked characters.'
+    : '';
+  return `SINGLETON IDENTITY LOCK: Each named entity (${list}) MUST appear EXACTLY ONCE in the entire frame at its assigned position. ZERO clones, ZERO duplicates, ZERO second copy sitting in the crowd, foreground, or background.${crowdClause}`;
+}
+
+export function extractSceneRequirements(prompt: string): string[] {
+  const raw = prompt.trim();
+  if (!raw) return [];
+  const lower = raw.toLowerCase();
+  const reqs: string[] = [];
+  reqs.push(`Core request: ${raw.slice(0, 140)}`);
+
+  const actionMatch = lower.match(
+    /\b(fighting|battle|battling|punching|kicking|clashing|dodging|attacking|charging|flying|running|jumping|chasing|exploding|firing|casting|racing|swimming|dancing)\b/
+  );
+  if (actionMatch) {
+    reqs.push(
+      `Action MUST clearly show "${actionMatch[1]}" with dynamic motion poses, tension, and energy, NOT standing calmly, smiling, or posing still`
+    );
+  }
+  const vsMatch = raw.match(/\b([a-z0-9']+)\s+(?:fighting|vs\.?|versus|battling|against)\s+([a-z0-9']+)/i);
+  if (vsMatch) {
+    reqs.push(`Both characters clearly visible and interacting in combat: ${vsMatch[1]} and ${vsMatch[2]}`);
+  }
+  if (
+    !allowsExplicitDuplicates(raw) &&
+    (vsMatch || /\b(audience|spectators?|crowd|stadium|tournament|universe|fighters?|contestants?|arena|stands|seats)\b/i.test(lower))
+  ) {
+    reqs.push(
+      'Singleton entity rule: each named fighter/contestant appears EXACTLY ONCE in the scene; never duplicate a fighter inside the audience, crowd, or background'
+    );
+  }
+  if (/\b(anime|manga|cel[- ]shad|cartoon|photoreal|realistic|cinematic|editorial|oil paint|watercolor)\b/i.test(raw)) {
+    const m = raw.match(/\b(anime|manga|cel[- ]shad\w*|cartoon|photoreal\w*|realistic|cinematic|editorial|oil paint\w*|watercolor)\b/i);
+    if (m) reqs.push(`Visual style: ${m[1]}`);
+  }
+  return Array.from(new Set(reqs)).slice(0, 6);
+}
+
 /**
  * Detects whether a user reply clearly picks/confirms a style direction so the
  * harness unlocks generation instead of asking again.
+ * IMPORTANT: Only pass `previousAskedStyle = true` when the assistant genuinely asked
+ * for style/direction options on the previous turn (`session.awaitingStyleForPrompt`),
+ * NEVER just because `lockedGoalPrompt` exists (e.g. from "hi").
  */
 export function hasExplicitStyleConfirmation(prompt: string, previousAskedStyle: boolean): boolean {
   const lower = prompt.trim().toLowerCase();
@@ -160,8 +242,12 @@ export function hasExplicitStyleConfirmation(prompt: string, previousAskedStyle:
   }
   if (previousAskedStyle) {
     if (/\b(wait|cancel|stop|hold on|not yet)\b/.test(lower)) return false;
-    // Accept single digits ("1", "2", "3"), ordinals ("first"), or any non-cancel direct answer
-    if (isShortConfirmationReply(lower) || lower.length >= 1) return true;
+    // Accept single digits ("1", "2", "3"), ordinals ("first"), or concise style picks
+    if (isShortConfirmationReply(lower)) return true;
+    // Also accept focused style selection phrases (<= 14 words) that aren't a fresh "create/make me a..." request
+    const words = lower.split(/\s+/).filter(Boolean);
+    const looksLikeNewRequest = /\b(create me|generate a|make me a|draw me|can you make)\b/.test(lower);
+    if (words.length <= 14 && !looksLikeNewRequest) return true;
   }
   return false;
 }
@@ -213,9 +299,32 @@ export function detectCompoundEditClauses(prompt: string): string[] {
 export function evaluateToolContract(input: ToolContractInput): RouteDecisionResult {
   const needsTool = input.needsToolProb >= 0.45;
   const underspecifiedProb = input.underspecifiedProb ?? 0;
-  const heuristicHalf = !input.userConfirmedStyle && isHalfBakedPrompt(input.prompt);
+  const lowerPrompt = input.prompt.trim().toLowerCase();
+  const isLayerOrManualCommand =
+    input.hasCanvasImage &&
+    /\b(drop shadow|shadow|contrast|brightness|exposure|saturation|blur|opacity|blend mode|dark|darker|brighter|sharper|crop|smart crop|add text|add title|add headline|add caption|watermark|font|bold)\b/i.test(
+      lowerPrompt
+    );
+  const isAddingObjectToCanvas =
+    input.hasCanvasImage &&
+    !isLayerOrManualCommand &&
+    /\b(add|put|place|insert|drop|overlay|include)\s+(?:a|an|the|some)?\s*[a-z]/i.test(lowerPrompt);
+  const hasConcreteSegmentColorOrEdit =
+    input.hasSelectedSegment &&
+    input.prompt.trim().length > 0 &&
+    !/^(hi|hello|hey|help|what|why|how)\b/i.test(lowerPrompt);
+  const heuristicHalf =
+    !input.userConfirmedStyle &&
+    !hasConcreteSegmentColorOrEdit &&
+    !isLayerOrManualCommand &&
+    !isAddingObjectToCanvas &&
+    isHalfBakedPrompt(input.prompt);
   const isUnderspecified =
-    !input.userConfirmedStyle && (underspecifiedProb >= 0.68 || heuristicHalf);
+    !input.userConfirmedStyle &&
+    !hasConcreteSegmentColorOrEdit &&
+    !isLayerOrManualCommand &&
+    !isAddingObjectToCanvas &&
+    (underspecifiedProb >= 0.68 || heuristicHalf);
   const clauses = detectCompoundEditClauses(input.prompt);
   const isComplexMultiEdit = clauses.length >= 2;
 
@@ -227,6 +336,39 @@ export function evaluateToolContract(input: ToolContractInput): RouteDecisionRes
   )}% confidence).`;
 
   if (
+    input.hasCanvasImage &&
+    isLayerOrManualCommand &&
+    !isAddingObjectToCanvas &&
+    input.rawActionKind !== 'chat_reply' &&
+    !/\b(explain|what is|how do|suggest|ideas?)\b/i.test(lowerPrompt)
+  ) {
+    actionKind = 'manual_surgical_tool';
+    if (/\b(crop|smart crop|frame|reframe)\b/i.test(lowerPrompt)) {
+      recommendedTool = 'smart_crop';
+    } else if (/\b(text|title|headline|caption|watermark|label)\b/i.test(lowerPrompt)) {
+      recommendedTool = 'add_text';
+    } else if (/\b(shadow|layer|opacity|blend|watch|stone|background|object)\b/i.test(lowerPrompt)) {
+      recommendedTool = 'layer_adjust';
+    } else {
+      recommendedTool = 'canvas_adjust';
+    }
+    contractEnforced = true;
+    contractReason = `Direct studio command routed to zero-cost manual tool (${recommendedTool}).`;
+  } else if (isAddingObjectToCanvas && actionKind === 'text_to_image') {
+    actionKind = 'segment_image_edit';
+    recommendedTool = 'image_edit';
+    contractEnforced = true;
+    contractReason =
+      'Canvas already has an image — preserving base canvas and routing object insertion to layered edit instead of replacing the canvas.';
+  } else if (
+    hasConcreteSegmentColorOrEdit &&
+    (input.rawActionKind === 'ask_clarifying_details' || input.rawActionKind === 'ask_style_with_refs')
+  ) {
+    actionKind = 'segment_image_edit';
+    recommendedTool = 'image_edit';
+    contractEnforced = true;
+    contractReason = 'Segment is explicitly selected — editing that segment directly without redundant clarification.';
+  } else if (
     isUnderspecified &&
     input.rawActionKind !== 'chat_reply' &&
     input.rawActionKind !== 'manual_surgical_tool'
@@ -319,6 +461,7 @@ export function evaluateToolContract(input: ToolContractInput): RouteDecisionRes
 export function combineReviewVerdict(params: {
   meetsRequestProb: number;
   identityProb: number;
+  noDuplicateProb?: number;
   qualityScore: number; // 0..4
   detectedIssue: DecisionDetectedIssue;
   issueConfidence: number;
@@ -332,36 +475,60 @@ export function combineReviewVerdict(params: {
   const meetsRequest = params.meetsRequestProb >= 0.62;
   const ssimOk = !params.isEdit || params.protectedSSIM === undefined || params.protectedSSIM >= 0.78;
   const identityPreserved = !params.isEdit || (params.identityProb >= 0.62 && ssimOk);
+  const duplicateDetected =
+    params.detectedIssue === 'duplicate_entity' ||
+    (params.noDuplicateProb !== undefined && params.noDuplicateProb < 0.62);
+  const resolvedIssue: DecisionDetectedIssue =
+    duplicateDetected ? 'duplicate_entity' : params.detectedIssue;
   const qualityNormalized = Math.round(Math.max(0, Math.min(100, (params.qualityScore / 4) * 100)));
-  const qIdx = Math.max(0, Math.min(4, Math.round(params.qualityScore)));
-  const qualityLabel = QUALITY_RUBRIC_LABELS[qIdx];
+  // Honest calibrated label bands aligned strictly with the 0..100 normalized score
+  const qualityLabel =
+    qualityNormalized >= 88
+      ? 'Exceptional magazine-grade result'
+      : qualityNormalized >= 74
+      ? 'Good clean studio quality'
+      : qualityNormalized >= 55
+      ? 'Acceptable with minor flaws (needs refinement)'
+      : qualityNormalized >= 35
+      ? 'Poor quality (needs retry)'
+      : 'Broken artifacts or unreadable output';
 
   let nextAction: DecisionReviewAction = params.modelNextAction;
   let reason = `Quality ${qualityNormalized}/100 · matches prompt ${Math.round(
     params.meetsRequestProb * 100
   )}%`;
+  if (params.noDuplicateProb !== undefined) {
+    reason += ` · unique ${Math.round(params.noDuplicateProb * 100)}%`;
+  }
 
-  if (meetsRequest && identityPreserved && params.qualityScore >= 2.6) {
+  if (meetsRequest && identityPreserved && !duplicateDetected && qualityNormalized >= 72) {
     nextAction = 'accept';
-    reason += ' — accepted as clean studio output.';
+    reason += ' accepted as clean studio output.';
   } else if (params.iteration >= params.maxIterations) {
     nextAction = params.isEdit && !identityPreserved ? 'switch_manual_tool' : 'ask_user';
-    reason += ` — reached max ${params.maxIterations} auto-upgrade loops; handing back control.`;
+    reason += ` reached max ${params.maxIterations} auto-upgrade loops; handing back control.`;
+  } else if (duplicateDetected) {
+    nextAction = 'revert_and_retry';
+    reason += ' duplicate/cloned entity detected in scene; retrying with singleton lock.';
   } else if (!identityPreserved) {
     nextAction = params.protectedSSIM !== undefined && params.protectedSSIM < 0.72
       ? 'switch_manual_tool'
       : 'surgical_crop_edit';
-    reason += ' — identity/posture drift detected; isolating region or reverting to manual tool.';
-  } else if (params.detectedIssue === 'bad_lighting_color') {
+    reason += ' identity/posture drift detected; isolating region or reverting to manual tool.';
+  } else if (resolvedIssue === 'bad_lighting_color') {
     nextAction = 'switch_manual_tool';
-    reason += ' — lighting/color mismatch can be corrected cleanly with non-destructive adjustments.';
+    reason += ' lighting/color mismatch can be corrected cleanly with non-destructive adjustments.';
   } else if (
-    params.detectedIssue === 'artifacts_blur' ||
-    params.detectedIssue === 'prompt_mismatch' ||
-    params.detectedIssue === 'unwanted_background_change'
+    !meetsRequest ||
+    qualityNormalized < 72 ||
+    resolvedIssue === 'artifacts_blur' ||
+    resolvedIssue === 'prompt_mismatch' ||
+    resolvedIssue === 'unwanted_background_change'
   ) {
     nextAction = params.isEdit ? 'surgical_crop_edit' : 'revert_and_retry';
-    reason += ` — detected ${params.detectedIssue.replace(/_/g, ' ')}; auto-upgrading.`;
+    reason += ` detected ${
+      !meetsRequest ? 'contract/prompt mismatch' : resolvedIssue.replace(/_/g, ' ')
+    }; auto-upgrading.`;
   }
 
   return {
@@ -369,14 +536,65 @@ export function combineReviewVerdict(params: {
     meetsRequestProb: Number(params.meetsRequestProb.toFixed(3)),
     identityPreserved,
     identityProb: Number(params.identityProb.toFixed(3)),
+    noDuplicateProb:
+      params.noDuplicateProb !== undefined ? Number(params.noDuplicateProb.toFixed(3)) : undefined,
+    duplicateDetected,
     qualityScore: Number(params.qualityScore.toFixed(2)),
     qualityNormalized,
     qualityLabel,
-    detectedIssue: params.detectedIssue,
+    detectedIssue: resolvedIssue,
     issueConfidence: Number(params.issueConfidence.toFixed(3)),
     nextAction,
     nextActionConfidence: Number(params.nextActionConfidence.toFixed(3)),
     reason,
+    model: 'gemini-decision-2',
+  };
+}
+
+export function combineArtifactReverifyVerdict(params: {
+  matchesContextProb: number;
+  singletonCleanProb: number;
+  cleanIsolationProb: number;
+  qualityScore: number; // 0..4
+  detectedIssue: 'none' | 'duplicate_entity' | 'context_mismatch' | 'cluttered_edges' | 'artifacts_blur';
+  artifactLabel: string;
+  existingEntities?: string[];
+}): ArtifactReverifyResult {
+  const score = Math.round(Math.max(0, Math.min(100, (params.qualityScore / 4) * 100)));
+  const duplicateDetected =
+    params.detectedIssue === 'duplicate_entity' || params.singletonCleanProb < 0.62;
+  const resolvedIssue = duplicateDetected ? 'duplicate_entity' : params.detectedIssue;
+  const passed =
+    !duplicateDetected &&
+    params.matchesContextProb >= 0.6 &&
+    params.cleanIsolationProb >= 0.55 &&
+    score >= 68;
+
+  const existing = (params.existingEntities ?? []).filter(Boolean).slice(0, 6);
+  const repairMap: Record<ArtifactReverifyResult['detectedIssue'], string> = {
+    none: 'sharper silhouette and cleaner detail',
+    duplicate_entity: existing.length
+      ? `generate ONLY a single unique "${params.artifactLabel}" object; DO NOT clone or repeat existing scene entities (${existing.join(', ')})`
+      : `generate EXACTLY ONE single isolated "${params.artifactLabel}" with zero duplicate copies`,
+    context_mismatch: `match the exact style, proportions, and lighting implied by "${params.artifactLabel}" and the active scene context`,
+    cluttered_edges: 'strictly pure flat #00FF00 background with zero floor, zero shadows, and clean outer silhouette',
+    artifacts_blur: 'crisp focused edges, intact proportions, zero warping or cut-off parts',
+  };
+
+  const reason = passed
+    ? `Verified ${score}/100 · Context ${Math.round(params.matchesContextProb * 100)}% · Unique ${Math.round(params.singletonCleanProb * 100)}%`
+    : `Flagged (${resolvedIssue.replace(/_/g, ' ')}): ${score}/100 · Context ${Math.round(params.matchesContextProb * 100)}% · Unique ${Math.round(params.singletonCleanProb * 100)}%`;
+
+  return {
+    passed,
+    score,
+    matchesContextProb: Number(params.matchesContextProb.toFixed(3)),
+    singletonCleanProb: Number(params.singletonCleanProb.toFixed(3)),
+    cleanIsolationProb: Number(params.cleanIsolationProb.toFixed(3)),
+    duplicateDetected,
+    detectedIssue: resolvedIssue,
+    reason,
+    repairInstruction: repairMap[resolvedIssue],
     model: 'gemini-decision-2',
   };
 }
@@ -423,6 +641,8 @@ export function buildRefinedRetryPrompt(
   const fixes: Record<DecisionDetectedIssue, string> = {
     none: 'sharper detail and cleaner solid color separation',
     identity_drift: 'strictly preserve the original face, expression, hair, and exact body pose',
+    duplicate_entity:
+      'remove ALL duplicate or cloned copies of existing fighters/characters; each named character appears EXACTLY ONCE at its assigned position and any audience/crowd contains only completely distinct non-duplicate figures',
     prompt_mismatch: 'follow every requested subject, object, and color detail accurately',
     artifacts_blur: 'crisp edges, clean anatomy, high sharpness, zero blur or warping',
     bad_lighting_color: 'intentional solid colors, balanced studio exposure, natural contrast, no muddy tint',

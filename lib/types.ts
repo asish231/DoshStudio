@@ -55,7 +55,11 @@ export type StudioTool =
   | 'pan'
   | 'zoom';
 
-export type RightPanelTab = 'chat' | 'segments' | 'layers' | 'adjust' | 'agent';
+export type RightPanelTab = 'chat' | 'world' | 'segments' | 'layers' | 'adjust' | 'agent';
+
+export type SegmentEngineMode = 'fal-matte' | 'pixel-flow' | 'slimsam';
+export type MaskDisplayMode = 'both' | 'mask' | 'outline';
+export type ScrollBehaviorMode = 'pan' | 'zoom';
 
 export type NormalizedPoint = {
   x: number; // 0..1
@@ -75,6 +79,9 @@ export interface StudioSegment {
   category: 'subject' | 'body' | 'clothing' | 'prop' | 'background' | 'object';
   bbox: NormalizedBox;
   polygon?: NormalizedPoint[];
+  maskDataUrl?: string;
+  contourStyle?: 'smooth' | 'sharp';
+  maskEngine?: 'fal-matte' | 'slimsam' | 'pixel-flow' | 'llm';
   parentId?: string;
   isGroup?: boolean;
   childrenIds?: string[];
@@ -97,6 +104,20 @@ export interface StudioSegment {
   ownerProjectId?: string;
   imageVersionId?: string;
   isCustomLasso?: boolean;
+  editHistory?: SegmentHistoryCommit[];
+}
+
+export interface SegmentHistoryCommit {
+  id: string;
+  label: string;
+  timestamp: number;
+  patchDataUrl: string;
+  thumbnailDataUrl?: string;
+  appliedTint?: {
+    color: string;
+    blendMode: BlendMode;
+    opacity: number;
+  };
 }
 
 export interface AdjustmentParams {
@@ -149,11 +170,22 @@ export interface StudioLayer {
   segmentId?: string;
   thumbnailDataUrl?: string;
   isAutoLayer?: boolean;
+  isAiDecomposed?: boolean;
+  aiLayerRole?: 'background' | 'object';
   solidColor?: string;
   imageDataUrl?: string;
   textContent?: string;
   textColor?: string;
   textSize?: number;
+  textBold?: boolean;
+  textItalic?: boolean;
+  textAlign?: 'left' | 'center' | 'right';
+  textFont?: 'sans' | 'serif' | 'mono' | 'display';
+  textShadow?: boolean;
+  textPos?: NormalizedPoint;
+  shapeKind?: 'rect' | 'ellipse';
+  shapeBox?: NormalizedBox;
+  shapeRadius?: number;
   transform: {
     x: number;
     y: number;
@@ -334,6 +366,8 @@ export interface ChatMessageReviewCard {
   qualityLabel: string;
   meetsRequestProb: number;
   identityProb: number;
+  noDuplicateProb?: number;
+  duplicateDetected?: boolean;
   protectedSSIM?: number;
   detectedIssue: string;
   nextAction: string;
@@ -347,6 +381,15 @@ export interface ChatArtifactItem {
   label: string;
   imageUrl: string;
   addedToCanvas?: boolean;
+  reverify?: {
+    passed: boolean;
+    score: number;
+    duplicateDetected: boolean;
+    singletonProb: number;
+    matchesContextProb: number;
+    attempts: number;
+    reason: string;
+  };
 }
 
 export interface StudioChatMessage {
@@ -362,6 +405,8 @@ export interface StudioChatMessage {
   maxRounds?: number;
   activeStepLabel?: string;
   generatedImageUrl?: string;
+  imageGenModel?: string;
+  imageGenPrompt?: string;
   artifactItems?: ChatArtifactItem[];
   sources?: SearchSourceItem[];
   styleOptions?: string[];
@@ -381,6 +426,9 @@ export interface StudioChatMessage {
   };
   agentTrace?: MultiAgentTraceItem[];
   review?: ChatMessageReviewCard;
+  llmProvider?: 'codex' | 'asi-ultra' | 'gemini';
+  llmModel?: string;
+  llmFallbackUsed?: boolean;
   error?: string;
   timestamp: number;
 }
@@ -393,6 +441,52 @@ export interface StudioChatSession {
   messages: StudioChatMessage[];
   awaitingStyleForPrompt?: string;
   lockedGoalPrompt?: string;
+  activeContract?: string[];
+  lastImageGenModel?: string;
+  lastImageGenPrompt?: string;
+  updatedAt: number;
+}
+
+export interface WorldModelEntity {
+  id: string;
+  name: string;
+  role: 'character' | 'prop' | 'environment';
+  identityNotes: string;
+  poseOrState: string;
+  worldPosition: string;
+}
+
+export interface WorldModelShot {
+  id: string;
+  label: string;
+  cameraPlacement: string;
+  prompt: string;
+  imageUrl?: string;
+  score?: number;
+  worldMatchProb?: number;
+  identityMatchProb?: number;
+  povMatchProb?: number;
+  singularityProb?: number;
+  audienceSepProb?: number;
+  duplicateDetected?: boolean;
+  weakestEntity?: string;
+  contractPassed?: boolean;
+  reviewNote?: string;
+  auditLog?: string[];
+  refinementPasses?: number;
+  status: 'pending' | 'generating' | 'reviewing' | 'refining' | 'done' | 'failed';
+}
+
+export interface WorldModelState {
+  id: string;
+  settingName: string;
+  architecture: string;
+  lightingLock: string;
+  entities: WorldModelEntity[];
+  contractRules: string[];
+  establishingPrompt: string;
+  establishingShotUrl?: string;
+  cameraShots: WorldModelShot[];
   updatedAt: number;
 }
 

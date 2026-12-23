@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { validateSolidColorRule } from '@/lib/blend-and-color';
 import { isFaiKeyConfigured, isFalKeyConfigured } from '@/lib/gemini';
 import {
-  aspectRatioToFalSize,
+  buildFalRequestPayload,
   resolveModelForRequest,
   TEXT_TO_IMAGE_MODELS,
   IMAGE_EDIT_MODELS,
@@ -37,6 +37,7 @@ export async function POST(req: NextRequest) {
       sourceImageUrl?: string;
       referenceImageUrls?: string[];
       allowGradient?: boolean;
+      returnDataUrl?: boolean;
     };
 
     const prompt = (body.prompt ?? '').trim();
@@ -80,14 +81,17 @@ export async function POST(req: NextRequest) {
 
     // 1. Prefer fal.run proxy when FAL_KEY is configured (covers all 6 allowlisted model IDs).
     if (isFalKeyConfigured()) {
-      const payload: Record<string, unknown> = {
+      const payload = buildFalRequestPayload({
+        model: resolvedModel,
         prompt,
-        image_size: aspectRatioToFalSize(body.aspectRatio ?? '16:9'),
-      };
-
-      if (requestMode === 'image_edit' && hasValidSource) {
-        payload.image_urls = [body.sourceImageUrl, ...safeRefs];
-      }
+        mode: requestMode,
+        aspectRatio: body.aspectRatio ?? '16:9',
+        qualityPreset: body.qualityPreset ?? 'high',
+        imageUrls:
+          requestMode === 'image_edit' && hasValidSource
+            ? [body.sourceImageUrl!, ...safeRefs]
+            : undefined,
+      });
 
       const falUrl = `https://fal.run/${resolvedModel}`;
       const falRes = await fetch(falUrl, {
@@ -119,11 +123,32 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      let finalImageUrl = imageUrl;
+      if (body.returnDataUrl && /^https:\/\//i.test(imageUrl)) {
+        try {
+          const host = new URL(imageUrl).hostname.toLowerCase();
+          if (host.endsWith('.fal.media') || host === 'fal.media' || host.endsWith('.fal.run')) {
+            const imgRes = await fetch(imageUrl, { redirect: 'error' });
+            if (imgRes.ok) {
+              const ct = (imgRes.headers.get('content-type') ?? 'image/png').split(';')[0].trim();
+              if (/^image\/(png|jpeg|webp)$/i.test(ct)) {
+                const buf = Buffer.from(await imgRes.arrayBuffer());
+                if (buf.byteLength > 0 && buf.byteLength <= 15 * 1024 * 1024) {
+                  finalImageUrl = `data:${ct};base64,${buf.toString('base64')}`;
+                }
+              }
+            }
+          }
+        } catch {
+          // Keep original HTTPS URL if server conversion fails
+        }
+      }
+
       return NextResponse.json({
         provider: 'fal-ai',
         model: resolvedModel,
         mode: requestMode,
-        imageUrl,
+        imageUrl: finalImageUrl,
       });
     }
 
@@ -166,7 +191,7 @@ export async function POST(req: NextRequest) {
     // 3. Honest 503 when neither key is configured.
     return NextResponse.json(
       {
-        error: `Selected model "${resolvedModel}" requires FAL_KEY or FAI_API_KEY in Settings > Secrets. Surgical Canvas tools (segment recolor, remove, background cutout, relight, layers, looks, upscale) still work immediately with zero key required.`,
+        error: `Selected model "${resolvedModel}" requires FAL_KEY (fal.ai) or FAI_API_KEY in .env.local. Manual canvas tools (recolor, remove, cutout, relight, layers, looks, upscale) work with no key required.`,
         code: 'MODEL_KEY_MISSING',
         model: resolvedModel,
         mode: requestMode,

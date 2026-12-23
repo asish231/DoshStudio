@@ -62,8 +62,16 @@ export function polygonToSvgPoints(polygon: NormalizedPoint[]): string {
   return polygon.map((p) => `${(p.x * 100).toFixed(2)},${(p.y * 100).toFixed(2)}`).join(' ');
 }
 
-export function polygonToSvgPath(polygon: NormalizedPoint[]): string {
+export function polygonToSvgPath(polygon: NormalizedPoint[], sharp = false): string {
   if (polygon.length < 3) return '';
+  if (sharp) {
+    const first = polygon[0];
+    let d = `M ${(first.x * 100).toFixed(2)} ${(first.y * 100).toFixed(2)}`;
+    for (let i = 1; i < polygon.length; i++) {
+      d += ` L ${(polygon[i].x * 100).toFixed(2)} ${(polygon[i].y * 100).toFixed(2)}`;
+    }
+    return `${d} Z`;
+  }
   const n = polygon.length;
   const startMidX = ((polygon[n - 1].x + polygon[0].x) / 2) * 100;
   const startMidY = ((polygon[n - 1].y + polygon[0].y) / 2) * 100;

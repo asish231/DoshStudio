@@ -236,8 +236,8 @@ export default function AgentVerifyPanel({
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Filter 79 MCP tools…"
-                className="h-8 w-full rounded-lg border border-[#E5E5E7] bg-white pl-8 pr-2.5 text-[12px] text-[#111111] outline-none focus:border-[#111111]"
+                placeholder={`Filter ${MCP_TOOL_REGISTRY.length} MCP tools...`}
+                className="h-8 w-full rounded-lg border border-[#E5E5E7] bg-white pl-8 pr-2.5 text-[12px] text-[#111111] placeholder:text-[#5F6368] focus:border-[#111111]"
               />
             </div>
             <select

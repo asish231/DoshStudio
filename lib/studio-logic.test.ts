@@ -22,9 +22,12 @@ import {
   IMAGE_EDIT_MODELS,
   TEXT_TO_IMAGE_MODELS,
   aspectRatioToFalSize,
+  buildFalRequestPayload,
   getModelSpec,
   isValidImageEditModel,
   isValidTextToImageModel,
+  qualityPresetToGptQuality,
+  qualityPresetToNanoResolution,
   resolveModelForRequest,
 } from './models';
 import {
@@ -176,6 +179,48 @@ test('model catalog validates exact text-to-image and image-edit IDs and clean d
   assert.equal(resolveModelForRequest({ requestedModel: 'fal-ai/flux/dev', mode: 'image_edit' }), null);
   assert.equal(aspectRatioToFalSize('16:9'), 'landscape_16_9');
   assert.equal(aspectRatioToFalSize('1:1'), 'square_hd');
+
+  assert.equal(qualityPresetToNanoResolution('draft'), '0.5K');
+  assert.equal(qualityPresetToNanoResolution('2k'), '2K');
+  assert.equal(qualityPresetToNanoResolution('4k'), '4K');
+  assert.equal(qualityPresetToGptQuality('draft'), 'low');
+  assert.equal(qualityPresetToGptQuality('standard'), 'medium');
+  assert.equal(qualityPresetToGptQuality('high'), 'high');
+
+  const nanoPayload = buildFalRequestPayload({
+    model: 'google/nano-banana-2.1/edit',
+    prompt: 'matte ceramic mug',
+    mode: 'image_edit',
+    aspectRatio: '16:9',
+    qualityPreset: '2k',
+    imageUrls: ['https://v3b.fal.media/test.png'],
+  });
+  assert.equal(nanoPayload.aspect_ratio, '16:9');
+  assert.equal(nanoPayload.resolution, '2K');
+  assert.equal('image_size' in nanoPayload, false);
+  assert.deepEqual(nanoPayload.image_urls, ['https://v3b.fal.media/test.png']);
+
+  const gptPayload = buildFalRequestPayload({
+    model: 'openai/gpt-image-2',
+    prompt: 'studio watch',
+    mode: 'text_to_image',
+    aspectRatio: '1:1',
+    qualityPreset: 'standard',
+  });
+  assert.equal(gptPayload.image_size, 'square_hd');
+  assert.equal(gptPayload.quality, 'medium');
+  assert.equal('image_urls' in gptPayload, false);
+
+  const fluxPayload = buildFalRequestPayload({
+    model: 'fal-ai/flux/schnell',
+    prompt: 'white mug',
+    mode: 'text_to_image',
+    aspectRatio: '4:3',
+    qualityPreset: 'high',
+  });
+  assert.equal(fluxPayload.image_size, 'landscape_4_3');
+  assert.equal(fluxPayload.num_inference_steps, 4);
+  assert.equal(fluxPayload.num_images, 1);
 });
 
 test('silhouette polygon helpers clamp bounds, trace smooth paths, and group repeated parts', () => {
@@ -570,4 +615,478 @@ test('segmentation guards detect background-only results, sort foreground on top
   assert.equal(rightLabel.right, '8px');
   assert.equal(rightLabel.transform, 'translate(0%, -100%)');
 });
+
+import { applyChromaKeyToBuffer } from './canvas-ops';
+import { CODEX_SCENE_LAYERS_SCHEMA } from './server-llm';
+
+test('applyChromaKeyToBuffer removes pure green/magenta screens, despills edges, and keeps subjects opaque', () => {
+  const w = 16;
+  const h = 16;
+  const greenData = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      if (x >= 6 && x <= 9 && y >= 6 && y <= 9) {
+        // Dark chronograph watch face pixel
+        greenData[i] = 24;
+        greenData[i + 1] = 24;
+        greenData[i + 2] = 28;
+        greenData[i + 3] = 255;
+      } else if (x === 5 && y === 7) {
+        // Anti-aliased edge pixel with green spill
+        greenData[i] = 30;
+        greenData[i + 1] = 72;
+        greenData[i + 2] = 30;
+        greenData[i + 3] = 255;
+      } else if (x === 6 && y === 6) {
+        // Bright beige stone fringe pixel next to green screen
+        greenData[i] = 195;
+        greenData[i + 1] = 228;
+        greenData[i + 2] = 188;
+        greenData[i + 3] = 255;
+      } else {
+        // Pure chroma green screen
+        greenData[i] = 4;
+        greenData[i + 1] = 250;
+        greenData[i + 2] = 8;
+        greenData[i + 3] = 255;
+      }
+    }
+  }
+  const keyedGreen = applyChromaKeyToBuffer(greenData, w, h, 'green');
+  assert.equal(keyedGreen[3], 0); // top-left corner transparent
+  assert.equal(keyedGreen[(7 * w + 7) * 4 + 3], 255); // subject opaque
+  const edgeIdx = (7 * w + 5) * 4;
+  assert.ok(keyedGreen[edgeIdx + 3] > 0 && keyedGreen[edgeIdx + 3] < 255); // feathered alpha
+  assert.ok(keyedGreen[edgeIdx + 1] <= 34); // green spill suppressed
+  const stoneEdgeIdx = (6 * w + 6) * 4;
+  assert.ok(keyedGreen[stoneEdgeIdx + 1] <= 195); // lime fringe completely removed from bright stone edge
+
+  const magData = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      if (x >= 6 && x <= 9 && y >= 6 && y <= 9) {
+        // Green plant pixel preserved on magenta screen
+        magData[i] = 36;
+        magData[i + 1] = 148;
+        magData[i + 2] = 42;
+        magData[i + 3] = 255;
+      } else {
+        magData[i] = 252;
+        magData[i + 1] = 6;
+        magData[i + 2] = 248;
+        magData[i + 3] = 255;
+      }
+    }
+  }
+  const keyedMag = applyChromaKeyToBuffer(magData, w, h, 'magenta');
+  assert.equal(keyedMag[3], 0); // corner transparent
+  assert.equal(keyedMag[(7 * w + 7) * 4 + 3], 255); // green plant opaque
+});
+
+test('CODEX_SCENE_LAYERS_SCHEMA enforces strict structured JSON contract', () => {
+  assert.equal(CODEX_SCENE_LAYERS_SCHEMA.type, 'object');
+  assert.equal(CODEX_SCENE_LAYERS_SCHEMA.additionalProperties, false);
+  assert.deepEqual(CODEX_SCENE_LAYERS_SCHEMA.required, ['backgroundDescription', 'layers']);
+  const props = CODEX_SCENE_LAYERS_SCHEMA.properties as Record<string, { items?: { required?: string[]; additionalProperties?: boolean } }>;
+  assert.equal(props.layers.items?.additionalProperties, false);
+  assert.deepEqual(props.layers.items?.required, ['name', 'description', 'keyColor', 'occludedBy']);
+});
+
+import { buildLayerFilterCss, hexToRgba } from './canvas-ops';
+
+test('evaluateToolContract protects canvas on object insertion, unlocks short segment edits, and routes layer/text/crop commands', () => {
+  const segEdit = evaluateToolContract({
+    hasCanvasImage: true,
+    hasReferenceImage: false,
+    hasSelectedSegment: true,
+    userConfirmedStyle: false,
+    prompt: 'make it white',
+    needsToolProb: 0.9,
+    rawActionKind: 'ask_clarifying_details',
+    actionConfidence: 0.7,
+    searchProb: 0.1,
+    multiAgentProb: 0.1,
+    costScore: 2,
+    recommendedTool: 'image_edit',
+    recommendedT2iModel: 'google/nano-banana-2.1',
+    recommendedEditModel: 'google/nano-banana-2.1/edit',
+    actionProbabilities: {},
+    underspecifiedProb: 0.85,
+  });
+  assert.equal(segEdit.actionKind, 'segment_image_edit');
+  assert.equal(segEdit.isUnderspecified, false);
+
+  const addCar = evaluateToolContract({
+    hasCanvasImage: true,
+    hasReferenceImage: true,
+    hasSelectedSegment: false,
+    userConfirmedStyle: true,
+    prompt: 'add a red sports car in the image',
+    needsToolProb: 0.95,
+    rawActionKind: 'text_to_image',
+    actionConfidence: 0.8,
+    searchProb: 0.1,
+    multiAgentProb: 0.4,
+    costScore: 3,
+    recommendedTool: 'text_to_image',
+    recommendedT2iModel: 'google/nano-banana-2.1',
+    recommendedEditModel: 'google/nano-banana-2.1/edit',
+    actionProbabilities: {},
+  });
+  assert.equal(addCar.actionKind, 'segment_image_edit');
+  assert.equal(addCar.contractEnforced, true);
+
+  const shadowCmd = evaluateToolContract({
+    hasCanvasImage: true,
+    hasReferenceImage: false,
+    hasSelectedSegment: false,
+    userConfirmedStyle: false,
+    prompt: 'add drop shadow to the watch layer',
+    needsToolProb: 0.9,
+    rawActionKind: 'segment_image_edit',
+    actionConfidence: 0.7,
+    searchProb: 0,
+    multiAgentProb: 0.1,
+    costScore: 1,
+    recommendedTool: 'image_edit',
+    recommendedT2iModel: 'google/nano-banana-2.1',
+    recommendedEditModel: 'google/nano-banana-2.1/edit',
+    actionProbabilities: {},
+  });
+  assert.equal(shadowCmd.actionKind, 'manual_surgical_tool');
+  assert.equal(shadowCmd.recommendedTool, 'layer_adjust');
+
+  const cropCmd = evaluateToolContract({
+    hasCanvasImage: true,
+    hasReferenceImage: false,
+    hasSelectedSegment: false,
+    userConfirmedStyle: false,
+    prompt: 'smart crop to 1:1',
+    needsToolProb: 0.9,
+    rawActionKind: 'segment_image_edit',
+    actionConfidence: 0.8,
+    searchProb: 0,
+    multiAgentProb: 0.1,
+    costScore: 1,
+    recommendedTool: 'image_edit',
+    recommendedT2iModel: 'google/nano-banana-2.1',
+    recommendedEditModel: 'google/nano-banana-2.1/edit',
+    actionProbabilities: {},
+  });
+  assert.equal(cropCmd.actionKind, 'manual_surgical_tool');
+  assert.equal(cropCmd.recommendedTool, 'smart_crop');
+});
+
+test('buildLayerFilterCss and hexToRgba emit valid per-layer CSS filters and shadows', () => {
+  assert.equal(hexToRgba('#000000', 0.4), 'rgba(0,0,0,0.400)');
+  const css = buildLayerFilterCss({
+    id: 'l1',
+    name: 'Watch',
+    type: 'image',
+    visible: true,
+    locked: false,
+    opacity: 100,
+    fillOpacity: 100,
+    blendMode: 'normal',
+    clippingMask: false,
+    maskEnabled: false,
+    maskInverted: false,
+    maskLinked: true,
+    maskFeather: 0,
+    adjustment: { brightness: 10, contrast: 25, saturation: -15, blur: 2 },
+    styles: {
+      dropShadow: { enabled: true, color: '#000000', blur: 16, offsetX: 0, offsetY: 8, opacity: 40 },
+    },
+    transform: { x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0, flipX: false, flipY: false },
+  });
+  assert.match(css, /brightness\(1\.100\)/);
+  assert.match(css, /contrast\(1\.250\)/);
+  assert.match(css, /saturate\(0\.850\)/);
+  assert.match(css, /blur\(2\.0px\)/);
+  assert.match(css, /drop-shadow\(0px 8px 16px rgba\(0,0,0,0\.400\)\)/);
+});
+
+import { extractSceneRequirements } from './decision-harness';
+import { refineSegmentPolygonFromPixels } from './pixel-plotter';
+
+test('extractSceneRequirements locks fighting action and both characters; fresh requests never auto-confirm style', () => {
+  const reqs = extractSceneRequirements('create me a pic of goku fighting yamushi in anime style');
+  assert.ok(reqs.some((r) => /fighting/i.test(r) && /NOT standing calmly/i.test(r)));
+  assert.ok(reqs.some((r) => /goku/i.test(r) && /yamushi/i.test(r)));
+  assert.ok(reqs.some((r) => /anime/i.test(r)));
+
+  // Previously a greeting ("hi") caused false style confirmation on turn 2; verify false!
+  assert.equal(hasExplicitStyleConfirmation('hey well i need you to create me a pic of goku fighting yamushi', false), false);
+  // Even when awaitingStyleForPrompt is true, a brand new "create me a..." request stays unconfirmed
+  assert.equal(hasExplicitStyleConfirmation('create me a pic of goku fighting yamushi', true), false);
+  // Short option replies still confirm cleanly
+  assert.equal(hasExplicitStyleConfirmation('2', true), true);
+});
+
+test('combineReviewVerdict rejects 66/100 score instead of mislabeling it good clean studio quality', () => {
+  const verdict = combineReviewVerdict({
+    meetsRequestProb: 0.72,
+    identityProb: 0.9,
+    qualityScore: 2.64, // 66/100
+    detectedIssue: 'none',
+    issueConfidence: 0.8,
+    modelNextAction: 'accept',
+    nextActionConfidence: 0.7,
+    isEdit: false,
+    iteration: 1,
+    maxIterations: 3,
+  });
+  assert.equal(verdict.qualityNormalized, 66);
+  assert.equal(verdict.nextAction, 'revert_and_retry');
+  assert.match(verdict.qualityLabel, /needs refinement/i);
+});
+
+test('refineSegmentPolygonFromPixels expands across matching spiky hair pixels and excludes sky background', () => {
+  const w = 64;
+  const h = 64;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      // Spiky dark anime hair region (including outer spike sticking up to y=8)
+      const inCore = x >= 20 && x <= 44 && y >= 22 && y <= 40;
+      const inSpike = x >= 29 && x <= 35 && y >= 8 && y <= 24;
+      const inSkin = x >= 24 && x <= 40 && y >= 41 && y <= 54;
+      if (inCore || inSpike) {
+        rgba[i] = 28;
+        rgba[i + 1] = 30;
+        rgba[i + 2] = 36;
+      } else if (inSkin) {
+        rgba[i] = 240;
+        rgba[i + 1] = 200;
+        rgba[i + 2] = 165;
+      } else {
+        // Bright blue sky background
+        rgba[i] = 78;
+        rgba[i + 1] = 168;
+        rgba[i + 2] = 245;
+      }
+      rgba[i + 3] = 255;
+    }
+  }
+  // Rough oversized seed polygon covering hair core + bit of sky & skin, missing top spike
+  const seed = [
+    { x: 0.28, y: 0.34 },
+    { x: 0.72, y: 0.34 },
+    { x: 0.72, y: 0.72 },
+    { x: 0.28, y: 0.72 },
+  ];
+  const res = refineSegmentPolygonFromPixels({
+    rgba,
+    width: w,
+    height: h,
+    seedPolygon: seed,
+    bbox: { x: 0.28, y: 0.34, w: 0.44, h: 0.38 },
+    hintHex: '#1c1e24',
+    category: 'object',
+  });
+  assert.equal(res.stats.refined, true);
+  assert.ok(res.stats.purityScore >= 0.85, `Expected high color purity, got ${res.stats.purityScore}`);
+  // Expanded upward past rough y=0.34 seed into spike tip (y <= 0.25)!
+  assert.ok(res.bbox.y < 0.25, `Expected contour to expand upward to spike tip, got y=${res.bbox.y}`);
+  // Excluded lower tan skin region (bottom <= 0.68)!
+  assert.ok(res.bbox.y + res.bbox.h <= 0.70, `Expected contour to exclude skin, got bottom=${res.bbox.y + res.bbox.h}`);
+});
+
+import { traceMaskOuterContour } from './pixel-plotter';
+import { isBrowserSamLoaded } from './sam-browser';
+import { WORLD_MODEL_PLAN_SCHEMA, extractJsonBlock } from './server-llm';
+
+test('traceMaskOuterContour traces closed normalized contour around binary mask and reports unloaded SAM safely', () => {
+  const w = 32;
+  const h = 32;
+  const mask = new Uint8Array(w * h);
+  for (let y = 8; y < 24; y++) {
+    for (let x = 10; x < 22; x++) {
+      mask[y * w + x] = 1;
+    }
+  }
+  const poly = traceMaskOuterContour(mask, w, h, 48);
+  assert.ok(poly.length >= 4 && poly.length <= 48, `Expected 4..48 vertices, got ${poly.length}`);
+  const minX = Math.min(...poly.map((p) => p.x));
+  const maxX = Math.max(...poly.map((p) => p.x));
+  const minY = Math.min(...poly.map((p) => p.y));
+  const maxY = Math.max(...poly.map((p) => p.y));
+  assert.ok(minX >= 0.25 && minX <= 0.4, `Unexpected minX=${minX}`);
+  assert.ok(maxX >= 0.6 && maxX <= 0.75, `Unexpected maxX=${maxX}`);
+  assert.ok(minY >= 0.2 && minY <= 0.35, `Unexpected minY=${minY}`);
+  assert.ok(maxY >= 0.68 && maxY <= 0.82, `Unexpected maxY=${maxY}`);
+  assert.equal(isBrowserSamLoaded(), false);
+});
+
+test('WORLD_MODEL_PLAN_SCHEMA enforces strict JSON schema for entities and camera shots', () => {
+  assert.equal(WORLD_MODEL_PLAN_SCHEMA.type, 'object');
+  assert.equal(WORLD_MODEL_PLAN_SCHEMA.additionalProperties, false);
+  assert.deepEqual(WORLD_MODEL_PLAN_SCHEMA.required, [
+    'settingName',
+    'architecture',
+    'lightingLock',
+    'entities',
+    'contractRules',
+    'establishingPrompt',
+    'shots',
+  ]);
+  const props = WORLD_MODEL_PLAN_SCHEMA.properties as Record<
+    string,
+    { items?: { required?: string[]; additionalProperties?: boolean } }
+  >;
+  assert.equal(props.entities.items?.additionalProperties, false);
+  assert.deepEqual(props.entities.items?.required, [
+    'name',
+    'role',
+    'identityNotes',
+    'poseOrState',
+    'worldPosition',
+  ]);
+  assert.equal(props.shots.items?.additionalProperties, false);
+  assert.deepEqual(props.shots.items?.required, ['label', 'cameraPlacement', 'prompt']);
+});
+
+test('extractJsonBlock handles closed fences, unclosed fences, and prose wrappers', () => {
+  assert.equal(extractJsonBlock('```json\n{"a":1}\n```'), '{"a":1}');
+  assert.equal(extractJsonBlock('```json\n{"a":1}'), '{"a":1}');
+  assert.equal(extractJsonBlock('Plan:\n{"a":1}\nDone.'), '{"a":1}');
+});
+
+import {
+  allowsExplicitDuplicates,
+  buildSingletonExclusionInstruction,
+  combineArtifactReverifyVerdict,
+} from './decision-harness';
+
+test('singleton entity contract blocks Fighter A/B cloned in audience and allows explicit clone prompts', () => {
+  assert.equal(allowsExplicitDuplicates('Goku fighting Zeno with shocked spectators'), false);
+  assert.equal(allowsExplicitDuplicates('Goku shadow clone jutsu'), true);
+
+  const lock = buildSingletonExclusionInstruction(['Goku', 'Zeno-sama'], {
+    audiencePresent: true,
+  });
+  assert.match(lock, /EXACTLY ONCE/);
+  assert.match(lock, /Goku, Zeno-sama/);
+  assert.match(lock, /spectator/i);
+  assert.equal(
+    buildSingletonExclusionInstruction(['Goku'], { allowDuplicates: true }),
+    ''
+  );
+
+  const reqs = extractSceneRequirements('Universe 7 Goku fighting Zeno in tournament stadium');
+  assert.ok(reqs.some((r) => /Singleton entity rule/i.test(r)));
+
+  const dupReview = combineReviewVerdict({
+    meetsRequestProb: 0.9,
+    identityProb: 0.9,
+    noDuplicateProb: 0.22,
+    qualityScore: 3.4,
+    detectedIssue: 'none',
+    issueConfidence: 0.7,
+    modelNextAction: 'accept',
+    nextActionConfidence: 0.8,
+    isEdit: false,
+    iteration: 1,
+    maxIterations: 3,
+  });
+  assert.equal(dupReview.duplicateDetected, true);
+  assert.equal(dupReview.detectedIssue, 'duplicate_entity');
+  assert.equal(dupReview.nextAction, 'revert_and_retry');
+  assert.match(buildRefinedRetryPrompt('Tournament arena', dupReview), /remove ALL duplicate/i);
+
+  const artFail = combineArtifactReverifyVerdict({
+    matchesContextProb: 0.88,
+    singletonCleanProb: 0.31,
+    cleanIsolationProb: 0.85,
+    qualityScore: 3.2,
+    detectedIssue: 'none',
+    artifactLabel: 'Shocked audience member',
+    existingEntities: ['Goku', 'Zeno-sama'],
+  });
+  assert.equal(artFail.passed, false);
+  assert.equal(artFail.duplicateDetected, true);
+  assert.match(artFail.repairInstruction, /DO NOT clone/i);
+
+  const artPass = combineArtifactReverifyVerdict({
+    matchesContextProb: 0.9,
+    singletonCleanProb: 0.93,
+    cleanIsolationProb: 0.88,
+    qualityScore: 3.3,
+    detectedIssue: 'none',
+    artifactLabel: 'Energy pillar',
+  });
+  assert.equal(artPass.passed, true);
+  assert.equal(artPass.score, 83);
+});
+
+import { extractMaskFromBinaryMatte, trackPixelsAcrossInkLines } from './pixel-matte';
+
+test('pixel-matte preserves sharp anime spikes, removes specks, bridges ink lines, and emits L-path SVG', () => {
+  const w = 64;
+  const h = 64;
+  // White-on-black matte with triangle spike + 1px noise speck
+  const matte = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      const inBody = x >= 20 && x <= 44 && y >= 24 && y <= 44;
+      const inSpike = y >= 6 && y <= 24 && Math.abs(x - 32) <= Math.round((y - 6) * 0.35);
+      const isSpeck = x === 4 && y === 4;
+      const val = inBody || inSpike || isSpeck ? 255 : 0;
+      matte[i] = val;
+      matte[i + 1] = val;
+      matte[i + 2] = val;
+      matte[i + 3] = 255;
+    }
+  }
+  const parsed = extractMaskFromBinaryMatte({
+    rgba: matte,
+    width: w,
+    height: h,
+    polarity: 'white_on_black',
+    emitDataUrl: false,
+  });
+  assert.ok(parsed.bbox.y <= 0.14, `Expected top spike captured, got y=${parsed.bbox.y}`);
+  assert.ok(parsed.bbox.x >= 0.28, `Expected isolated speck dropped, got x=${parsed.bbox.x}`);
+  const sharpPath = polygonToSvgPath(parsed.polygon, true);
+  assert.match(sharpPath, / L /);
+  assert.equal(sharpPath.includes(' Q '), false);
+
+  // Multi-seed ink-bridge tracker leaps across a 1px dark anime ink line splitting two yellow tufts
+  const anime = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      const inLeftTuft = x >= 14 && x <= 30 && y >= 18 && y <= 38;
+      const inInkLine = x === 31 && y >= 18 && y <= 38;
+      const inRightTuft = x >= 32 && x <= 48 && y >= 18 && y <= 38;
+      const inSkin = x >= 18 && x <= 44 && y >= 40 && y <= 54;
+      if (inInkLine) {
+        anime[i] = 15; anime[i + 1] = 15; anime[i + 2] = 15;
+      } else if (inLeftTuft || inRightTuft) {
+        anime[i] = 240; anime[i + 1] = 200; anime[i + 2] = 90;
+      } else if (inSkin) {
+        anime[i] = 235; anime[i + 1] = 185; anime[i + 2] = 150;
+      } else {
+        anime[i] = 70; anime[i + 1] = 165; anime[i + 2] = 245;
+      }
+      anime[i + 3] = 255;
+    }
+  }
+  const tracked = trackPixelsAcrossInkLines({
+    rgba: anime,
+    width: w,
+    height: h,
+    positivePoints: [{ x: 0.34, y: 0.44 }],
+    negativePoints: [{ x: 0.5, y: 0.72 }],
+    hintHex: '#f0c85a',
+    emitDataUrl: false,
+  });
+  assert.ok(tracked.bbox.x + tracked.bbox.w >= 0.7, `Expected bridge across ink line into right tuft, got right=${tracked.bbox.x + tracked.bbox.w}`);
+  assert.ok(tracked.bbox.y + tracked.bbox.h <= 0.64, `Expected skin excluded, got bottom=${tracked.bbox.y + tracked.bbox.h}`);
+});
+
 

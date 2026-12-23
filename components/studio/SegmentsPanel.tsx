@@ -22,7 +22,7 @@ import {
   ListChecks,
   Layers,
 } from 'lucide-react';
-import type { AspectRatio, StudioSegment } from '@/lib/types';
+import type { AspectRatio, SegmentEngineMode, StudioSegment } from '@/lib/types';
 
 interface SegmentsPanelProps {
   segments: StudioSegment[];
@@ -53,6 +53,13 @@ interface SegmentsPanelProps {
   onRedo: () => void;
   onToggleCompare: () => void;
   onDuplicateBase: () => void;
+  onQuickSegmentEdit?: (segmentId: string, prompt: string) => void;
+  onRevertSegmentCommit?: (segmentId: string, commitId: string) => void;
+  onRunNeuralSam?: () => void;
+  onPrecisionMaskSegment?: (segmentId: string) => void;
+  segmentEngine?: SegmentEngineMode;
+  isSamLoading?: boolean;
+  samStatus?: string | null;
 }
 
 export default function SegmentsPanel({
@@ -84,8 +91,19 @@ export default function SegmentsPanel({
   onRedo,
   onToggleCompare,
   onDuplicateBase,
+  onQuickSegmentEdit,
+  onRevertSegmentCommit,
+  onRunNeuralSam,
+  onPrecisionMaskSegment,
+  segmentEngine = 'fal-matte',
+  isSamLoading = false,
+  samStatus = null,
 }: SegmentsPanelProps) {
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [segEditDraft, setSegEditDraft] = useState('');
+  const [historyOpen, setHistoryOpen] = useState(true);
+  const activeSeg =
+    selectedIds.length === 1 ? segments.find((s) => s.id === selectedIds[0]) : undefined;
 
   const topLevel = segments.filter((s) => !s.parentId);
   const childrenByParent = new Map<string, StudioSegment[]>();
@@ -285,6 +303,102 @@ export default function SegmentsPanel({
         </div>
       </div>
 
+      {/* Selected Segment Quick AI Edit & Per-Segment Git History */}
+      {activeSeg && (
+        <div
+          data-testid="selected-segment-card"
+          className="mx-3 mb-2 space-y-2 rounded-xl border border-[#E5E5E7] bg-[#FAFAFB] p-2.5 text-[11.5px]"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="truncate font-semibold text-[#111111]">
+              Editing: {activeSeg.name}
+            </span>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {onPrecisionMaskSegment && (
+                <button
+                  type="button"
+                  data-testid="precision-mask-selected-btn"
+                  disabled={isSamLoading}
+                  onClick={() => onPrecisionMaskSegment(activeSeg.id)}
+                  className="rounded-md bg-[#111111] px-2 py-0.5 text-[10px] font-medium text-white hover:bg-[#27272A] disabled:opacity-40"
+                >
+                  {activeSeg.maskEngine === 'fal-matte' ? 'Re-mask' : 'Mask'}
+                </button>
+              )}
+              <span className="text-[10px] text-[#5F6368]">
+                {activeSeg.editHistory?.length ?? 0} commits
+              </span>
+            </div>
+          </div>
+
+          {onQuickSegmentEdit && (
+            <form
+              className="flex gap-1"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const val = segEditDraft.trim();
+                if (!val) return;
+                onQuickSegmentEdit(activeSeg.id, val);
+                setSegEditDraft('');
+              }}
+            >
+              <input
+                type="text"
+                value={segEditDraft}
+                onChange={(e) => setSegEditDraft(e.target.value)}
+                placeholder={`Edit ${activeSeg.name} (e.g. white)...`}
+                aria-label={`Edit ${activeSeg.name} prompt`}
+                className="h-7 min-w-0 flex-1 rounded-lg border border-[#E5E5E7] bg-white px-2 text-[11.5px] text-[#111111] outline-none focus:border-[#111111]"
+              />
+              <button
+                type="submit"
+                disabled={!segEditDraft.trim()}
+                className="h-7 rounded-lg bg-[#111111] px-2.5 text-[11px] font-medium text-white hover:bg-[#27272A] disabled:opacity-40"
+              >
+                Apply
+              </button>
+            </form>
+          )}
+
+          {activeSeg.editHistory && activeSeg.editHistory.length > 0 && (
+            <div className="border-t border-[#E5E5E7] pt-1.5">
+              <button
+                type="button"
+                onClick={() => setHistoryOpen((v) => !v)}
+                className="flex w-full items-center justify-between text-[10.5px] font-medium text-[#52525B]"
+              >
+                <span>Segment history ({activeSeg.editHistory.length})</span>
+                <span>{historyOpen ? 'Hide' : 'Show'}</span>
+              </button>
+              {historyOpen && (
+                <div className="mt-1.5 max-h-28 space-y-1 overflow-y-auto">
+                  {[...activeSeg.editHistory].reverse().map((commit, revIdx) => (
+                    <div
+                      key={commit.id}
+                      className="flex items-center justify-between gap-1.5 rounded-lg bg-white px-2 py-1 text-[10.5px]"
+                    >
+                      <span className="truncate text-[#111111]">{commit.label}</span>
+                      {onRevertSegmentCommit && revIdx > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => onRevertSegmentCommit(activeSeg.id, commit.id)}
+                          className="shrink-0 rounded bg-[#F2F2F4] px-1.5 py-0.5 font-medium text-[#111111] hover:bg-[#111111] hover:text-white"
+                        >
+                          Revert
+                        </button>
+                      )}
+                      {revIdx === 0 && (
+                        <span className="shrink-0 text-[9.5px] text-[#5F6368]">HEAD</span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Scrollable Segments list */}
       <div className="flex-1 overflow-y-auto px-3 pb-3 space-y-0.5">
         {topLevel.length === 0 ? (
@@ -306,6 +420,27 @@ export default function SegmentsPanel({
 
       {/* Bottom stacked action buttons matching Grok Imagine right rail */}
       <div className="border-t border-[#E5E5E7] bg-white px-3 pt-3 pb-2 space-y-2">
+        {onRunNeuralSam && (
+          <button
+            type="button"
+            data-testid="run-neural-sam-btn"
+            onClick={onRunNeuralSam}
+            disabled={!hasImage || isSamLoading || segments.length === 0}
+            className="flex h-9 w-full items-center justify-center gap-2 rounded-lg bg-[#111111] px-2 text-[12px] font-medium text-white hover:bg-[#27272A] disabled:opacity-40 transition-colors"
+          >
+            <Scan className="h-3.5 w-3.5" />
+            <span className="truncate">
+              {isSamLoading
+                ? samStatus || 'Masking...'
+                : segmentEngine === 'fal-matte'
+                ? 'Precision Mask (AI Matte)'
+                : segmentEngine === 'pixel-flow'
+                ? 'Refine (Pixel-Flow)'
+                : 'Refine with SlimSAM (Neural)'}
+            </span>
+          </button>
+        )}
+
         <button
           type="button"
           onClick={onAutoLayerAndFill}
