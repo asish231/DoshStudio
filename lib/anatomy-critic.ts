@@ -22,6 +22,7 @@ export interface AnatomyCritiqueResult {
   severity: AnatomySeverity;
   limbCounts: AnatomyLimbCounts;
   poseMatch: boolean;
+  bodyBuildMatch: boolean;
   outfitMatch: boolean;
   identityMatch: boolean;
   defects: string[];
@@ -39,6 +40,7 @@ export const ANATOMY_CRITIC_OUTPUT_SCHEMA: Record<string, unknown> = {
     'severity',
     'limbCounts',
     'poseMatch',
+    'bodyBuildMatch',
     'outfitMatch',
     'identityMatch',
     'defects',
@@ -60,6 +62,7 @@ export const ANATOMY_CRITIC_OUTPUT_SCHEMA: Record<string, unknown> = {
       },
     },
     poseMatch: { type: 'boolean' },
+    bodyBuildMatch: { type: 'boolean' },
     outfitMatch: { type: 'boolean' },
     identityMatch: { type: 'boolean' },
     defects: {
@@ -138,6 +141,7 @@ export function parseAnatomyCritiqueJson(
   }
 
   const poseMatch = asBool(obj.poseMatch, true);
+  const bodyBuildMatch = asBool(obj.bodyBuildMatch, true);
   const outfitMatch = asBool(obj.outfitMatch, true);
   const identityMatch = asBool(obj.identityMatch, true);
 
@@ -150,14 +154,21 @@ export function parseAnatomyCritiqueJson(
 
   if (extraLimbs.length > 0 || !poseMatch || !identityMatch) {
     severity = 'critical';
+  } else if (!bodyBuildMatch && severity === 'none') {
+    severity = 'minor';
   } else if (defects.length > 0 && severity === 'none') {
     severity = 'minor';
+  }
+
+  if (!bodyBuildMatch && !defects.some((d) => /build|thick|slim|proportion|body/i.test(d))) {
+    defects.push('Body build/thickness drifted from the character reference (pose guide thickness leaked into character)');
   }
 
   const passed =
     extraLimbs.length === 0 &&
     severity === 'none' &&
     poseMatch &&
+    bodyBuildMatch &&
     outfitMatch &&
     identityMatch &&
     asBool(obj.passed, true);
@@ -182,6 +193,7 @@ export function parseAnatomyCritiqueJson(
     severity,
     limbCounts,
     poseMatch,
+    bodyBuildMatch,
     outfitMatch,
     identityMatch,
     defects: defects.slice(0, 6),
@@ -219,7 +231,7 @@ export function buildSurgicalRepairPrompt(params: {
     `DEFECTS FOUND IN THE ATTACHED IMAGE:\n${defectBullets}`,
     `EXACT FIX TO APPLY:\n${params.critique.surgicalRepairInstruction}`,
     'STRICT PRESERVATION LOCK (keep 100% identical to the attached image & references):',
-    '- Keep the EXACT same character face, hair, expression, outfit, colors, and art style.',
+    '- Keep the EXACT same character face, hair, expression, body build/thickness (slimness, waist, thighs, hips, arms, bust), outfit, colors, and art style from the character reference.',
     '- Keep the EXACT same body posture, joint angles, camera angle, framing, and background.',
     '- Ensure strictly normal human limb counts (2 arms, 2 hands, 2 legs, 2 feet total).',
     params.hasReferenceImages

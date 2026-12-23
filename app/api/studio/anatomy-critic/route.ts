@@ -110,8 +110,8 @@ export async function POST(req: NextRequest) {
         : '1. Count visible human arms, legs, hands, and feet strictly on the subject in Image 1. Flag ANY extra/duplicate/floating third arm, leg, hand, or foot as severity="critical". Note: a partially occluded limb resting naturally behind a knee or torso still counts as 1 limb (do not hallucinate missing limbs from normal occlusion).',
       '2. Check joint connectivity, head/neck twist direction (ensure the face is not twisted impossibly backward), shoulder/hip alignment, and severe hand/foot warping.',
       refImgs.length > 0
-        ? '3. Compare pose angles, framing, character identity (face/hair), and outfit/colors closely against the reference image(s).'
-        : '3. Check that pose, identity, and outfit match the user prompt.',
+        ? '3. Compare pose angles/framing against the pose reference, and compare character identity (face/hair), outfit/colors, AND TRUE BODY BUILD/THICKNESS (waist, hips, thighs, arms, bust/chest width) strictly against the character reference. Set bodyBuildMatch=false if the generated character became noticeably thicker, curvier, bulkier, or slimmer because the pose sketch leaked its body thickness into the character!'
+        : '3. Check that pose, body proportions, identity, and outfit match the user prompt.',
       '4. If ANY defect is found, write surgicalRepairInstruction as an EDIT-ONLY command telling the image editor EXACTLY what to remove or fix in Image 1 while STRICTLY keeping the exact same pose, camera angle, character identity, hair, outfit, and background unchanged. NEVER suggest changing the pose or drawing a different character.',
       '5. If Image 1 is anatomically clean and faithful to the pose/references, set passed=true, severity="none", defects=[], and surgicalRepairInstruction="".',
       'Reply ONLY with valid JSON matching the exact schema.',

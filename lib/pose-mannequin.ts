@@ -118,7 +118,7 @@ export function buildMannequinGuidedRenderPrompt(params: {
   const lines = [
     `LOCKED GOAL: ${cleanedReq}`,
     params.hasCharacterRef && params.hasMannequinRef
-      ? 'REFERENCE ROLES: Use Image 1 strictly for character identity, face, hair, outfit, colors, and art style. Use Image 2 strictly for the exact body pose, limb angles, foreshortening, framing, and camera angle.'
+      ? 'REFERENCE ROLES: Use Image 1 strictly for character identity, face, hair, TRUE body build/proportions/thickness (slender/lean/athletic waist, thighs, hips, arms, chest), outfit, colors, and art style. Use Image 2 strictly for bone angles, joint positions, limb paths, foreshortening, framing, and camera angle — NEVER copy the pose sketch/mannequin body thickness, thigh/hip width, bust size, hair length, or clothing cut.'
       : params.hasMannequinRef
       ? 'POSE LOCK: Follow the exact body pose, limb angles, foreshortening, and camera angle of the attached mannequin reference.'
       : 'IDENTITY LOCK: Preserve the exact character identity, face, hair, outfit, and art style from the attached reference.',
@@ -147,6 +147,9 @@ export function computeAnatomyScore(critique: AnatomyCritiqueResult | null): num
   if (critique.severity === 'critical' || extraCount > 0 || !critique.poseMatch || !critique.identityMatch) {
     const base = !critique.poseMatch || !critique.identityMatch ? 36 : 30;
     return Math.max(8, base - extraCount * 10 - Math.max(0, critique.defects.length - 1) * 4);
+  }
+  if (!critique.bodyBuildMatch) {
+    return Math.max(36, 56 - critique.defects.length * 6);
   }
   // Minor localized defect
   return Math.max(38, 68 - critique.defects.length * 8);
@@ -188,6 +191,7 @@ export function rankDualJudgeCandidates(
           c.anatomyCritique.limbCounts.arms > 2 ||
           c.anatomyCritique.limbCounts.legs > 2 ||
           !c.anatomyCritique.poseMatch ||
+          !c.anatomyCritique.bodyBuildMatch ||
           !c.anatomyCritique.identityMatch)
     );
 
