@@ -58,6 +58,11 @@ import {
 } from '@/lib/storage';
 import { analyzeImagePixels, evaluateEditVerification } from '@/lib/verification';
 import {
+  buildSurgicalRepairPrompt,
+  shouldRunAnatomyRepair,
+  type AnatomyCritiqueResult,
+} from '@/lib/anatomy-critic';
+import {
   consumeStudioChatStream,
   createEmptyChatSession,
   loadChatSessionsLocal,
@@ -4196,6 +4201,8 @@ export default function DodoStudio() {
     } = params;
     const lockedGoal = goalPrompt?.trim() || prompt;
     const maxIterations = Math.max(1, Math.min(3, maxPasses));
+    let allowedIterations = maxIterations;
+    let autoAnatomyRepairs = 0;
     const baselineProj =
       projectsRef.current.find((p) => p.id === activeProjectIdRef.current) ?? activeProject;
     const baselineImageUrl = anchorImageUrl || baselineProj.currentImageDataUrl;
@@ -4205,6 +4212,8 @@ export default function DodoStudio() {
     let acceptedImageUrl: string | null = null;
     let previousBestImageUrl: string | null = anchorImageUrl || null;
     let previousBestScore = -1;
+    let surgicalRepairTargetUrl: string | null = null;
+    let surgicalRepairActive = false;
     const attemptHistory: RetryAttemptMemory[] = [...priorAttempts];
     let lastReview: ReviewDecisionResult | null = null;
     let lastHealedSkillName: string | undefined;
@@ -4342,33 +4351,37 @@ export default function DodoStudio() {
 
     setIsBusy(true);
     try {
-      for (let iteration = 1; iteration <= maxIterations; iteration++) {
+      for (let iteration = 1; iteration <= allowedIterations; iteration++) {
         if (signal.aborted) return;
 
         const passNum = startingPass + iteration - 1;
         const shortModel = activeModel.split('/').pop() ?? activeModel;
+        const isRepairPass: boolean = Boolean(surgicalRepairTargetUrl);
         const useAnchoredEdit =
-          mode === 'image_edit' || Boolean(previousBestImageUrl);
+          mode === 'image_edit' || Boolean(previousBestImageUrl) || isRepairPass;
         const effectiveMode: 'text_to_image' | 'image_edit' = useAnchoredEdit
           ? 'image_edit'
           : 'text_to_image';
-        const stepLabel =
-          useInPlaceCrop && targetSegment
-            ? `Editing "${targetSegment.name}" · pass ${passNum}`
-            : `Generating · pass ${passNum} (${shortModel})`;
+        const stepLabel = isRepairPass
+          ? `Surgical repair · pass ${passNum} (${shortModel})`
+          : useInPlaceCrop && targetSegment
+          ? `Editing "${targetSegment.name}" · pass ${passNum}`
+          : `Generating · pass ${passNum} (${shortModel})`;
         setRunningLabel(stepLabel);
         updateChatMessage(sessionId, assistantMsgId, (m) => ({
           ...m,
           currentRound: passNum,
-          maxRounds: startingPass + maxIterations - 1,
+          maxRounds: startingPass + allowedIterations - 1,
           activeStepLabel: stepLabel,
         }));
         upsertAgentTrace(
           sessionId,
           assistantMsgId,
-          'Editor',
+          isRepairPass ? 'Surgical Repair' : 'Editor',
           'running',
-          useInPlaceCrop && targetSegment
+          isRepairPass
+            ? `Same model (${shortModel}) · fixing detected defect in-place`
+            : useInPlaceCrop && targetSegment
             ? `Cropped edit on "${targetSegment.name}" (pass ${passNum})`
             : `Pass ${passNum} via ${activeModel}${previousBestImageUrl ? ' (anchored to previous image)' : ''}`
         );
@@ -4383,7 +4396,9 @@ export default function DodoStudio() {
         };
 
         if (effectiveMode === 'image_edit') {
-          const anchorSource = previousBestImageUrl || baselineImageUrl;
+          const anchorSource = surgicalRepairTargetUrl || previousBestImageUrl || baselineImageUrl;
+          surgicalRepairActive = isRepairPass;
+          surgicalRepairTargetUrl = null;
           if (!anchorSource) {
             updateChatMessage(sessionId, assistantMsgId, (m) => ({
               ...m,
@@ -4394,7 +4409,7 @@ export default function DodoStudio() {
             }));
             return;
           }
-          if (effectiveCropCtx) {
+          if (effectiveCropCtx && !surgicalRepairActive) {
             payload.sourceImageUrl = await downscaleToDataUrl(effectiveCropCtx.cropDataUrl, 1024);
             // Always supply the FULL picture alongside the cropped segment so the edit model
             // understands the higher scene hierarchy (person, clothes, hands, cement wall, floor).
@@ -4405,7 +4420,7 @@ export default function DodoStudio() {
           } else {
             const scaledAnchor = await downscaleToDataUrl(anchorSource, 1024);
             payload.sourceImageUrl = scaledAnchor;
-            if (previousBestImageUrl) {
+            if (previousBestImageUrl || surgicalRepairActive) {
               payload.referenceImageUrls = Array.from(
                 new Set([scaledAnchor, ...referenceUrls])
               ).slice(0, 4);
@@ -4497,8 +4512,8 @@ export default function DodoStudio() {
         }
 
         // Composite cropped segment edit back in-place with feathered mask (skipped when reasoning loop switched to full-scene guided edit)
-        const candidateUrl =
-          effectiveCropCtx && baselineImageUrl
+        const candidateUrl: string =
+          effectiveCropCtx && !surgicalRepairActive && baselineImageUrl
             ? await compositeEditedCropWithMask(baselineImageUrl, genData.imageUrl, effectiveCropCtx, 4)
             : genData.imageUrl;
 
@@ -4790,7 +4805,128 @@ export default function DodoStudio() {
           },
         }));
 
-        if (verdict.nextAction === 'accept' || iteration >= maxIterations) {
+        // Spawn independent Anatomy & Hallucination Critic sub-agent
+        // (counts limbs, verifies pose/identity/outfit against references, and proposes
+        // a SURGICAL in-place edit keeping the exact same model, pose, and character)
+        let anatomyCritique: AnatomyCritiqueResult | null = null;
+        if (!signal.aborted && !cropCtx) {
+          upsertAgentTrace(
+            sessionId,
+            assistantMsgId,
+            'Anatomy Critic',
+            'running',
+            `Auditing limbs, joints & pose lock (pass ${passNum})`
+          );
+          try {
+            const scaledRefs: string[] = [];
+            for (const r of referenceUrls.slice(0, 2)) {
+              if (r.startsWith('data:image/')) {
+                scaledRefs.push(await downscaleToDataUrl(r, 640));
+              } else {
+                scaledRefs.push(r);
+              }
+            }
+            const criticRes = await fetch('/api/studio/anatomy-critic', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                candidateImageUrl: scaledNew,
+                originalPrompt: lockedGoal,
+                referenceImageUrls: scaledRefs,
+                isEdit: effectiveMode === 'image_edit',
+                providerPreference: llmProviderRef.current,
+              }),
+              signal,
+            });
+            const criticData = (await criticRes.json().catch(() => ({}))) as {
+              critique?: AnatomyCritiqueResult;
+              error?: string;
+            };
+            if (criticRes.ok && criticData.critique) {
+              anatomyCritique = criticData.critique;
+              const counts = anatomyCritique.limbCounts;
+              upsertAgentTrace(
+                sessionId,
+                assistantMsgId,
+                'Anatomy Critic',
+                'done',
+                anatomyCritique.passed
+                  ? `Clean (${counts.arms}a/${counts.legs}l · ${anatomyCritique.provider ?? 'vision'})`
+                  : `${anatomyCritique.severity}: ${anatomyCritique.defects[0] ?? 'defect flagged'}`
+              );
+            } else {
+              upsertAgentTrace(
+                sessionId,
+                assistantMsgId,
+                'Anatomy Critic',
+                'error',
+                criticData.error ?? 'Skipped (critic unavailable)'
+              );
+            }
+          } catch (criticErr) {
+            if (signal.aborted) return;
+            upsertAgentTrace(
+              sessionId,
+              assistantMsgId,
+              'Anatomy Critic',
+              'error',
+              criticErr instanceof Error ? criticErr.message : 'Skipped'
+            );
+          }
+        }
+
+        const anatomyNeedsRepair = shouldRunAnatomyRepair(anatomyCritique);
+        if (anatomyNeedsRepair && anatomyCritique) {
+          appendThoughtLine(
+            `Anatomy Critic (Pass ${passNum}): ${anatomyCritique.summary} — Defects: ${anatomyCritique.defects.join('; ') || 'see repair plan'}.`
+          );
+          if (autoAnatomyRepairs < 1 && allowedIterations <= iteration && allowedIterations < 3) {
+            allowedIterations = Math.min(3, iteration + 1);
+          }
+        }
+
+        if (
+          anatomyNeedsRepair &&
+          anatomyCritique &&
+          autoAnatomyRepairs < 1 &&
+          iteration < allowedIterations
+        ) {
+          autoAnatomyRepairs += 1;
+          surgicalRepairTargetUrl = candidateUrl;
+          lastHealedSkillName = 'Anatomy Surgical Repair';
+          if (surgicalRepairActive) {
+            upsertAgentTrace(sessionId, assistantMsgId, 'Surgical Repair', 'done', `Pass ${passNum} still had defect`);
+          }
+          upsertAgentTrace(
+            sessionId,
+            assistantMsgId,
+            'QA Critic',
+            'done',
+            `Overridden by Anatomy Critic → surgical repair pass ${passNum + 1}`
+          );
+          appendThoughtLine(
+            `Spawning Surgical Repair on the SAME model (${activeModel}) anchored directly to Pass ${passNum}. Pose, character, outfit, and camera angle stay locked.`
+          );
+          currentPrompt = buildSurgicalRepairPrompt({
+            originalGoal: hierarchyCtx?.enrichedPrompt ?? lockedGoal,
+            critique: anatomyCritique,
+            hasReferenceImages: referenceUrls.length > 0,
+            userFeedbackNote,
+          });
+          continue;
+        }
+
+        if (surgicalRepairActive) {
+          upsertAgentTrace(
+            sessionId,
+            assistantMsgId,
+            'Surgical Repair',
+            'done',
+            anatomyNeedsRepair ? `Pass ${passNum} completed with remaining note` : `Defect fixed cleanly on pass ${passNum}`
+          );
+        }
+
+        if (verdict.nextAction === 'accept' || iteration >= allowedIterations) {
           upsertAgentTrace(
             sessionId,
             assistantMsgId,

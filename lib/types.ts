@@ -335,7 +335,17 @@ export interface SearchSourceItem {
 }
 
 export interface MultiAgentTraceItem {
-  agent: 'Router' | 'Skill Router' | 'Researcher' | 'Planner' | 'Editor' | 'QA Critic' | 'Self-Heal' | 'World Model';
+  agent:
+    | 'Router'
+    | 'Skill Router'
+    | 'Researcher'
+    | 'Planner'
+    | 'Editor'
+    | 'QA Critic'
+    | 'Anatomy Critic'
+    | 'Surgical Repair'
+    | 'Self-Heal'
+    | 'World Model';
   status: 'running' | 'done' | 'stopped' | 'error';
   summary: string;
 }
