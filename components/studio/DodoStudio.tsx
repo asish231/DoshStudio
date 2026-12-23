@@ -2590,6 +2590,31 @@ export default function DodoStudio() {
     }
   }, [activeProject, addLog, commitProjectUpdate, runSomTargetMask, selectedSegmentIds, showNotice, visibleSegments]);
 
+  const handleCapture3DReference = useCallback(
+    (dataUrl: string, label: string) => {
+      const refId = `ref_3d_${Date.now()}`;
+      setPendingChatImages((prev) => [
+        ...prev.slice(-3),
+        { id: refId, name: `${label}.png`, dataUrl },
+      ]);
+      commitProjectUpdate(
+        (p) => ({
+          ...p,
+          referenceSlots: [
+            ...p.referenceSlots.slice(-3),
+            { id: refId, name: `${label}.png`, dataUrl },
+          ],
+        }),
+        `Capture ${label}`,
+        'manual',
+        activeProjectIdRef.current
+      );
+      setRightTab('chat');
+      showNotice(`Captured "${label}" as reference in chat.`);
+    },
+    [commitProjectUpdate, showNotice]
+  );
+
   const handleMaskSelectedSegment = useCallback(
     async (segId: string) => {
       if (segmentEngine === 'fal-matte') {
@@ -7336,6 +7361,7 @@ export default function DodoStudio() {
           }}
           onSmartCrop={() => void handleSmartCrop()}
           onDropChatImage={handleUseChatImageOnCanvas}
+          onCapture3DReference={handleCapture3DReference}
           aspectRatio={activeProject.aspectRatio}
         />
 

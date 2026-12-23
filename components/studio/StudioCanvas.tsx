@@ -35,6 +35,7 @@ import {
 } from '@/lib/models';
 import type { ImageGenAvailability } from '@/lib/llm-providers';
 import ModelSelector from './ModelSelector';
+import Relief3DStage from './Relief3DStage';
 
 interface StudioCanvasProps {
   originalImageUrl: string;
@@ -106,6 +107,7 @@ interface StudioCanvasProps {
   onCancelCrop?: () => void;
   onSmartCrop?: () => void;
   onDropChatImage?: (imageUrl: string, label?: string) => void;
+  onCapture3DReference?: (dataUrl: string, label: string) => void;
   aspectRatio: AspectRatio;
 }
 
@@ -176,6 +178,7 @@ export default function StudioCanvas({
   onCancelCrop,
   onSmartCrop,
   onDropChatImage,
+  onCapture3DReference,
   aspectRatio,
 }: StudioCanvasProps) {
   const [splitPos, setSplitPos] = useState(50);
@@ -391,14 +394,14 @@ export default function StudioCanvas({
     aspectRatio === '16:9'
       ? '16 / 9'
       : aspectRatio === '9:16'
-      ? '9 / 16'
-      : aspectRatio === '4:3'
-      ? '4 / 3'
-      : aspectRatio === '3:4'
-      ? '3 / 4'
-      : aspectRatio === '3:2'
-      ? '3 / 2'
-      : '1 / 1';
+        ? '9 / 16'
+        : aspectRatio === '4:3'
+          ? '4 / 3'
+          : aspectRatio === '3:4'
+            ? '3 / 4'
+            : aspectRatio === '3:2'
+              ? '3 / 2'
+              : '1 / 1';
 
   const filterCss = buildCssFilterString(adjustments);
   const selectedSegments = segments.filter((s) => selectedSegmentIds.includes(s.id));
@@ -508,12 +511,12 @@ export default function StudioCanvas({
           activeTool === 'eraser'
             ? 'rgba(220,38,38,0.28)'
             : activeTool === 'dodge'
-            ? dodgeMode === 'burn'
-              ? 'rgba(0,0,0,0.22)'
-              : 'rgba(255,255,255,0.38)'
-            : activeTool === 'heal'
-            ? 'rgba(17,17,17,0.18)'
-            : 'rgba(37,99,235,0.22)';
+              ? dodgeMode === 'burn'
+                ? 'rgba(0,0,0,0.22)'
+                : 'rgba(255,255,255,0.38)'
+              : activeTool === 'heal'
+                ? 'rgba(17,17,17,0.18)'
+                : 'rgba(37,99,235,0.22)';
       }
       return;
     }
@@ -718,9 +721,8 @@ export default function StudioCanvas({
         touchAction: 'none',
         cursor: panStart ? 'grabbing' : undefined,
       }}
-      className={`relative flex min-w-0 flex-1 flex-col items-center justify-center bg-[#F7F7F8] overflow-hidden ${
-        isChatDragOver ? 'ring-2 ring-inset ring-[#111111]/40 bg-[#EFEFF2]' : ''
-      }`}
+      className={`relative flex min-w-0 flex-1 flex-col items-center justify-center bg-[#F7F7F8] overflow-hidden ${isChatDragOver ? 'ring-2 ring-inset ring-[#111111]/40 bg-[#EFEFF2]' : ''
+        }`}
     >
       {isChatDragOver && (
         <div
@@ -763,7 +765,11 @@ export default function StudioCanvas({
 
       {/* Subtle feedback banner */}
       {statusBanner && (
-        <div className="absolute top-3 right-4 z-30 flex max-w-sm items-center gap-2 rounded-lg border border-[#E5E5E7] bg-white px-3 py-2 text-[12px] text-[#111111] shadow-sm">
+        <div
+          className={`absolute top-3 z-30 flex max-w-sm items-center gap-2 rounded-lg border border-[#E5E5E7] bg-white px-3 py-2 text-[12px] text-[#111111] shadow-sm ${
+            currentImageUrl && onCapture3DReference ? 'right-[148px]' : 'right-4'
+          }`}
+        >
           <span className="leading-snug">{statusBanner}</span>
           <button
             type="button"
@@ -774,6 +780,19 @@ export default function StudioCanvas({
             ×
           </button>
         </div>
+      )}
+
+      {/* Top-right floating Wireframe 3D mini card */}
+      {currentImageUrl && onCapture3DReference && (
+        <Relief3DStage
+          imageUrl={currentImageUrl}
+          selectedSegment={
+            selectedSegmentIds.length === 1
+              ? segments.find((s) => s.id === selectedSegmentIds[0] && !s.isGroup) ?? null
+              : null
+          }
+          onCaptureReference={onCapture3DReference}
+        />
       )}
 
       {/* Center Artboard Frame */}
@@ -813,8 +832,8 @@ export default function StudioCanvas({
               cursor: panStart
                 ? 'grabbing'
                 : activeTool === 'zoom' && !spaceHeld
-                ? 'zoom-in'
-                : 'grab',
+                  ? 'zoom-in'
+                  : 'grab',
             }}
           >
             <button
@@ -841,559 +860,556 @@ export default function StudioCanvas({
             />
           </div>
         ) : (
-        <div
-          ref={frameRef}
-          data-testid="studio-canvas-frame"
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-          className="relative max-h-full max-w-full overflow-hidden rounded-lg border border-[#E5E5E7] shadow-sm checkerboard-bg select-none will-change-transform"
-          style={{
-            transform:
-              panOffset.x || panOffset.y || zoom !== 1
-                ? `translate(${panOffset.x}px, ${panOffset.y}px) scale(${zoom})`
-                : undefined,
-            transformOrigin: 'center center',
-            cursor:
-              panStart
-                ? 'grabbing'
-                : spaceHeld || activeTool === 'pan' || activeTool === 'select'
-                ? 'grab'
-                : activeTool === 'zoom'
-                ? 'zoom-in'
-                : activeTool === 'text'
-                ? 'text'
-                : 'crosshair',
-          }}
-        >
-          {/* Base Image Layer */}
-          <img
-            src={currentImageUrl}
-            alt="Active studio canvas"
-            draggable={false}
-            className={`block max-h-[calc(100vh-200px)] max-w-full object-contain transition-[filter] duration-75 ${
-              layers[0] && !layers[0].visible ? 'invisible' : ''
-            }`}
+          <div
+            ref={frameRef}
+            data-testid="studio-canvas-frame"
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            className="relative max-h-full max-w-full overflow-hidden rounded-lg border border-[#E5E5E7] shadow-sm checkerboard-bg select-none will-change-transform"
             style={{
-              filter: [filterCss, layers[0] ? buildLayerFilterCss(layers[0]) : '']
-                .filter(Boolean)
-                .join(' '),
-              opacity: layers[0] ? (layers[0].opacity / 100) * (layers[0].fillOpacity / 100) : 1,
+              transform:
+                panOffset.x || panOffset.y || zoom !== 1
+                  ? `translate(${panOffset.x}px, ${panOffset.y}px) scale(${zoom})`
+                  : undefined,
+              transformOrigin: 'center center',
+              cursor:
+                panStart
+                  ? 'grabbing'
+                  : spaceHeld || activeTool === 'pan' || activeTool === 'select'
+                    ? 'grab'
+                    : activeTool === 'zoom'
+                      ? 'zoom-in'
+                      : activeTool === 'text'
+                        ? 'text'
+                        : 'crosshair',
             }}
-          />
-
-          {/* Non-destructive extra layers (solid washes, text, shapes, isolated silhouette layers) */}
-          {layers.slice(1).map((layer) => {
-            if (!layer.visible) {
-              return null;
-            }
-            const op = (layer.opacity / 100) * (layer.fillOpacity / 100);
-            const blend = layer.blendMode === 'normal' ? 'normal' : blendModeToCanvasOp(layer.blendMode);
-            const tf = layer.transform;
-            const cssTransform = `translate(${tf.x}px, ${tf.y}px) rotate(${tf.rotation}deg) scale(${tf.scaleX * (tf.flipX ? -1 : 1)}, ${tf.scaleY * (tf.flipY ? -1 : 1)})`;
-
-            if (layer.type === 'solid' && layer.solidColor) {
-              return (
-                <div
-                  key={layer.id}
-                  className="pointer-events-none absolute inset-0"
-                  style={{
-                    backgroundColor: layer.solidColor,
-                    opacity: op,
-                    mixBlendMode: (blend === 'source-over' ? 'normal' : blend) as React.CSSProperties['mixBlendMode'],
-                  }}
-                />
-              );
-            }
-
-            if (layer.type === 'text' && layer.textContent) {
-              const fontFamily =
-                layer.textFont === 'serif'
-                  ? 'Georgia, "Times New Roman", serif'
-                  : layer.textFont === 'mono'
-                  ? '"SF Mono", ui-monospace, monospace'
-                  : layer.textFont === 'display'
-                  ? '"Arial Black", "Plus Jakarta Sans", sans-serif'
-                  : 'var(--font-sans), system-ui, sans-serif';
-              return (
-                <div
-                  key={layer.id}
-                  className="pointer-events-none absolute tracking-tight whitespace-pre-wrap"
-                  style={{
-                    left: `${(layer.textPos?.x ?? 0.08) * 100}%`,
-                    top: `${(layer.textPos?.y ?? 0.12) * 100}%`,
-                    color: layer.textColor ?? '#111111',
-                    fontSize: `${layer.textSize ?? 36}px`,
-                    fontWeight: layer.textBold === false ? 400 : 700,
-                    fontStyle: layer.textItalic ? 'italic' : 'normal',
-                    textAlign: layer.textAlign ?? 'left',
-                    fontFamily,
-                    textShadow: layer.textShadow ? '0 3px 12px rgba(0,0,0,0.45)' : undefined,
-                    opacity: op,
-                    transform: cssTransform,
-                  }}
-                >
-                  {layer.textContent}
-                </div>
-              );
-            }
-
-            if (layer.type === 'shape') {
-              const sb = layer.shapeBox ?? { x: 0.24, y: 0.24, w: 0.18, h: 0.18 };
-              const boxShadow = layer.styles?.dropShadow?.enabled
-                ? `${layer.styles.dropShadow.offsetX}px ${layer.styles.dropShadow.offsetY}px ${layer.styles.dropShadow.blur}px ${hexToRgba(layer.styles.dropShadow.color, layer.styles.dropShadow.opacity / 100)}`
-                : undefined;
-              return (
-                <div
-                  key={layer.id}
-                  className="pointer-events-none absolute"
-                  style={{
-                    left: `${sb.x * 100}%`,
-                    top: `${sb.y * 100}%`,
-                    width: `${sb.w * 100}%`,
-                    height: `${sb.h * 100}%`,
-                    borderRadius: layer.shapeKind === 'ellipse' ? '9999px' : `${layer.shapeRadius ?? 10}px`,
-                    backgroundColor: layer.solidColor ?? '#111111',
-                    opacity: op,
-                    boxShadow,
-                    mixBlendMode: (blend === 'source-over' ? 'normal' : blend) as React.CSSProperties['mixBlendMode'],
-                    transform: cssTransform,
-                  }}
-                />
-              );
-            }
-
-            if (layer.type === 'image' && layer.imageDataUrl?.trim()) {
-              const layerFilter = buildLayerFilterCss(layer);
-              return (
-                <img
-                  key={layer.id}
-                  src={layer.imageDataUrl}
-                  alt={layer.name}
-                  className="pointer-events-none absolute inset-0 h-full w-full object-contain"
-                  style={{
-                    opacity: op,
-                    filter: layerFilter || undefined,
-                    mixBlendMode: (blend === 'source-over' ? 'normal' : blend) as React.CSSProperties['mixBlendMode'],
-                    transform: cssTransform,
-                  }}
-                />
-              );
-            }
-            return null;
-          })}
-
-          {/* Vignette overlay */}
-          {adjustments.vignette > 0 && (
-            <div
-              className="pointer-events-none absolute inset-0"
+          >
+            {/* Base Image Layer */}
+            <img
+              src={currentImageUrl}
+              alt="Active studio canvas"
+              draggable={false}
+              className={`block max-h-[calc(100vh-200px)] max-w-full object-contain transition-[filter] duration-75 ${layers[0] && !layers[0].visible ? 'invisible' : ''
+                }`}
               style={{
-                background: `radial-gradient(circle, transparent 42%, rgba(0,0,0,${(adjustments.vignette / 135).toFixed(3)}) 100%)`,
+                filter: [filterCss, layers[0] ? buildLayerFilterCss(layers[0]) : '']
+                  .filter(Boolean)
+                  .join(' '),
+                opacity: layers[0] ? (layers[0].opacity / 100) * (layers[0].fillOpacity / 100) : 1,
               }}
             />
-          )}
 
-          {/* Subtle analog grain texture */}
-          {adjustments.grain > 0 && (
-            <div
-              className="pointer-events-none absolute inset-0"
-              style={{
-                backgroundImage:
-                  'radial-gradient(rgba(0,0,0,0.28) 0.7px, transparent 0.7px)',
-                backgroundSize: '4px 4px',
-                opacity: Math.min(0.4, adjustments.grain / 180),
-              }}
-            />
-          )}
+            {/* Non-destructive extra layers (solid washes, text, shapes, isolated silhouette layers) */}
+            {layers.slice(1).map((layer) => {
+              if (!layer.visible) {
+                return null;
+              }
+              const op = (layer.opacity / 100) * (layer.fillOpacity / 100);
+              const blend = layer.blendMode === 'normal' ? 'normal' : blendModeToCanvasOp(layer.blendMode);
+              const tf = layer.transform;
+              const cssTransform = `translate(${tf.x}px, ${tf.y}px) rotate(${tf.rotation}deg) scale(${tf.scaleX * (tf.flipX ? -1 : 1)}, ${tf.scaleY * (tf.flipY ? -1 : 1)})`;
 
-          {/* Live brush canvas overlay */}
-          <canvas
-            ref={paintCanvasRef}
-            width={1024}
-            height={768}
-            className="pointer-events-none absolute inset-0 h-full w-full"
-          />
-
-          {/* Before / After comparison split wipe */}
-          {compareMode && originalImageUrl.trim().length > 0 && (
-            <div className="pointer-events-none absolute inset-0">
-              <img
-                src={originalImageUrl}
-                alt="Before edit"
-                className="absolute inset-0 h-full w-full object-contain"
-                style={{ clipPath: `inset(0 ${100 - splitPos}% 0 0)` }}
-              />
-              <span className="absolute left-3 top-3 rounded bg-white/95 px-2 py-0.5 text-[11px] font-medium text-[#111111] shadow-sm">
-                Before
-              </span>
-              <span className="absolute right-3 top-3 rounded bg-white/95 px-2 py-0.5 text-[11px] font-medium text-[#111111] shadow-sm">
-                After
-              </span>
-              <div
-                className="absolute inset-y-0 w-0.5 bg-white shadow"
-                style={{ left: `${splitPos}%` }}
-              />
-              <input
-                type="range"
-                aria-label="Before and after split slider"
-                min={0}
-                max={100}
-                value={splitPos}
-                onChange={(e) => setSplitPos(Number(e.target.value))}
-                className="pointer-events-auto absolute inset-x-0 bottom-3 mx-auto w-48 studio-slider"
-              />
-            </div>
-          )}
-
-          {/* Coordinate grid overlay */}
-          {showGrid && (
-            <div
-              className="pointer-events-none absolute inset-0"
-              style={{
-                backgroundImage:
-                  'linear-gradient(to right, rgba(255,255,255,0.4) 1px, transparent 1px), linear-gradient(to bottom, rgba(255,255,255,0.4) 1px, transparent 1px)',
-                backgroundSize: '10% 10%',
-              }}
-            />
-          )}
-
-          {/* Clone Stamp sampled source crosshair */}
-          {activeTool === 'clone' && cloneOrigin && (
-            <div
-              className="pointer-events-none absolute z-30 h-5 w-5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-[#111111] shadow-[0_0_0_1px_#ffffff]"
-              style={{ left: `${cloneOrigin.x * 100}%`, top: `${cloneOrigin.y * 100}%` }}
-            />
-          )}
-
-          {/* Active Marquee Selection OR Interactive Crop Frame with rule-of-thirds */}
-          {activeSelection && (
-            <>
-              {activeTool === 'crop' && (
-                <div
-                  className="pointer-events-none absolute inset-0 z-20"
-                  style={{
-                    boxShadow: 'none',
-                  }}
-                >
+              if (layer.type === 'solid' && layer.solidColor) {
+                return (
                   <div
-                    className="absolute z-20 border-2 border-white shadow-[0_0_0_9999px_rgba(0,0,0,0.45)]"
+                    key={layer.id}
+                    className="pointer-events-none absolute inset-0"
+                    style={{
+                      backgroundColor: layer.solidColor,
+                      opacity: op,
+                      mixBlendMode: (blend === 'source-over' ? 'normal' : blend) as React.CSSProperties['mixBlendMode'],
+                    }}
+                  />
+                );
+              }
+
+              if (layer.type === 'text' && layer.textContent) {
+                const fontFamily =
+                  layer.textFont === 'serif'
+                    ? 'Georgia, "Times New Roman", serif'
+                    : layer.textFont === 'mono'
+                      ? '"SF Mono", ui-monospace, monospace'
+                      : layer.textFont === 'display'
+                        ? '"Arial Black", "Plus Jakarta Sans", sans-serif'
+                        : 'var(--font-sans), system-ui, sans-serif';
+                return (
+                  <div
+                    key={layer.id}
+                    className="pointer-events-none absolute tracking-tight whitespace-pre-wrap"
+                    style={{
+                      left: `${(layer.textPos?.x ?? 0.08) * 100}%`,
+                      top: `${(layer.textPos?.y ?? 0.12) * 100}%`,
+                      color: layer.textColor ?? '#111111',
+                      fontSize: `${layer.textSize ?? 36}px`,
+                      fontWeight: layer.textBold === false ? 400 : 700,
+                      fontStyle: layer.textItalic ? 'italic' : 'normal',
+                      textAlign: layer.textAlign ?? 'left',
+                      fontFamily,
+                      textShadow: layer.textShadow ? '0 3px 12px rgba(0,0,0,0.45)' : undefined,
+                      opacity: op,
+                      transform: cssTransform,
+                    }}
+                  >
+                    {layer.textContent}
+                  </div>
+                );
+              }
+
+              if (layer.type === 'shape') {
+                const sb = layer.shapeBox ?? { x: 0.24, y: 0.24, w: 0.18, h: 0.18 };
+                const boxShadow = layer.styles?.dropShadow?.enabled
+                  ? `${layer.styles.dropShadow.offsetX}px ${layer.styles.dropShadow.offsetY}px ${layer.styles.dropShadow.blur}px ${hexToRgba(layer.styles.dropShadow.color, layer.styles.dropShadow.opacity / 100)}`
+                  : undefined;
+                return (
+                  <div
+                    key={layer.id}
+                    className="pointer-events-none absolute"
+                    style={{
+                      left: `${sb.x * 100}%`,
+                      top: `${sb.y * 100}%`,
+                      width: `${sb.w * 100}%`,
+                      height: `${sb.h * 100}%`,
+                      borderRadius: layer.shapeKind === 'ellipse' ? '9999px' : `${layer.shapeRadius ?? 10}px`,
+                      backgroundColor: layer.solidColor ?? '#111111',
+                      opacity: op,
+                      boxShadow,
+                      mixBlendMode: (blend === 'source-over' ? 'normal' : blend) as React.CSSProperties['mixBlendMode'],
+                      transform: cssTransform,
+                    }}
+                  />
+                );
+              }
+
+              if (layer.type === 'image' && layer.imageDataUrl?.trim()) {
+                const layerFilter = buildLayerFilterCss(layer);
+                return (
+                  <img
+                    key={layer.id}
+                    src={layer.imageDataUrl}
+                    alt={layer.name}
+                    className="pointer-events-none absolute inset-0 h-full w-full object-contain"
+                    style={{
+                      opacity: op,
+                      filter: layerFilter || undefined,
+                      mixBlendMode: (blend === 'source-over' ? 'normal' : blend) as React.CSSProperties['mixBlendMode'],
+                      transform: cssTransform,
+                    }}
+                  />
+                );
+              }
+              return null;
+            })}
+
+            {/* Vignette overlay */}
+            {adjustments.vignette > 0 && (
+              <div
+                className="pointer-events-none absolute inset-0"
+                style={{
+                  background: `radial-gradient(circle, transparent 42%, rgba(0,0,0,${(adjustments.vignette / 135).toFixed(3)}) 100%)`,
+                }}
+              />
+            )}
+
+            {/* Subtle analog grain texture */}
+            {adjustments.grain > 0 && (
+              <div
+                className="pointer-events-none absolute inset-0"
+                style={{
+                  backgroundImage:
+                    'radial-gradient(rgba(0,0,0,0.28) 0.7px, transparent 0.7px)',
+                  backgroundSize: '4px 4px',
+                  opacity: Math.min(0.4, adjustments.grain / 180),
+                }}
+              />
+            )}
+
+            {/* Live brush canvas overlay */}
+            <canvas
+              ref={paintCanvasRef}
+              width={1024}
+              height={768}
+              className="pointer-events-none absolute inset-0 h-full w-full"
+            />
+
+            {/* Before / After comparison split wipe */}
+            {compareMode && originalImageUrl.trim().length > 0 && (
+              <div className="pointer-events-none absolute inset-0">
+                <img
+                  src={originalImageUrl}
+                  alt="Before edit"
+                  className="absolute inset-0 h-full w-full object-contain"
+                  style={{ clipPath: `inset(0 ${100 - splitPos}% 0 0)` }}
+                />
+                <span className="absolute left-3 top-3 rounded bg-white/95 px-2 py-0.5 text-[11px] font-medium text-[#111111] shadow-sm">
+                  Before
+                </span>
+                <span className="absolute right-3 top-3 rounded bg-white/95 px-2 py-0.5 text-[11px] font-medium text-[#111111] shadow-sm">
+                  After
+                </span>
+                <div
+                  className="absolute inset-y-0 w-0.5 bg-white shadow"
+                  style={{ left: `${splitPos}%` }}
+                />
+                <input
+                  type="range"
+                  aria-label="Before and after split slider"
+                  min={0}
+                  max={100}
+                  value={splitPos}
+                  onChange={(e) => setSplitPos(Number(e.target.value))}
+                  className="pointer-events-auto absolute inset-x-0 bottom-3 mx-auto w-48 studio-slider"
+                />
+              </div>
+            )}
+
+            {/* Coordinate grid overlay */}
+            {showGrid && (
+              <div
+                className="pointer-events-none absolute inset-0"
+                style={{
+                  backgroundImage:
+                    'linear-gradient(to right, rgba(255,255,255,0.4) 1px, transparent 1px), linear-gradient(to bottom, rgba(255,255,255,0.4) 1px, transparent 1px)',
+                  backgroundSize: '10% 10%',
+                }}
+              />
+            )}
+
+            {/* Clone Stamp sampled source crosshair */}
+            {activeTool === 'clone' && cloneOrigin && (
+              <div
+                className="pointer-events-none absolute z-30 h-5 w-5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-[#111111] shadow-[0_0_0_1px_#ffffff]"
+                style={{ left: `${cloneOrigin.x * 100}%`, top: `${cloneOrigin.y * 100}%` }}
+              />
+            )}
+
+            {/* Active Marquee Selection OR Interactive Crop Frame with rule-of-thirds */}
+            {activeSelection && (
+              <>
+                {activeTool === 'crop' && (
+                  <div
+                    className="pointer-events-none absolute inset-0 z-20"
+                    style={{
+                      boxShadow: 'none',
+                    }}
+                  >
+                    <div
+                      className="absolute z-20 border-2 border-white shadow-[0_0_0_9999px_rgba(0,0,0,0.45)]"
+                      style={{
+                        left: `${activeSelection.box.x * 100}%`,
+                        top: `${activeSelection.box.y * 100}%`,
+                        width: `${activeSelection.box.w * 100}%`,
+                        height: `${activeSelection.box.h * 100}%`,
+                      }}
+                    >
+                      <div className="grid h-full w-full grid-cols-3 grid-rows-3">
+                        {Array.from({ length: 9 }).map((_, idx) => (
+                          <div key={idx} className="border border-white/35" />
+                        ))}
+                      </div>
+                    </div>
+                    <div
+                      className="pointer-events-auto absolute bottom-3 left-1/2 z-40 flex -translate-x-1/2 items-center gap-1.5 rounded-full bg-white px-2.5 py-1 shadow-md"
+                      onPointerDown={(e) => e.stopPropagation()}
+                    >
+                      {onSmartCrop && (
+                        <button
+                          type="button"
+                          onClick={onSmartCrop}
+                          className="rounded-full px-2 py-0.5 text-[11px] font-medium text-[#111111] hover:bg-[#F2F2F4]"
+                        >
+                          AI Smart Crop
+                        </button>
+                      )}
+                      {onApplyCrop && (
+                        <button
+                          type="button"
+                          onClick={onApplyCrop}
+                          className="rounded-full bg-[#111111] px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-[#27272A]"
+                        >
+                          Apply Crop
+                        </button>
+                      )}
+                      {onCancelCrop && (
+                        <button
+                          type="button"
+                          onClick={onCancelCrop}
+                          className="rounded-full px-2 py-0.5 text-[11px] text-[#52525B] hover:bg-[#F2F2F4]"
+                        >
+                          Cancel
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+                {activeTool !== 'crop' && (
+                  <div
+                    className={`pointer-events-none absolute border-2 border-dashed border-white shadow-[0_0_0_1px_rgba(0,0,0,0.65)] ${activeSelection.type === 'ellipse' ? 'rounded-full' : 'rounded-sm'
+                      }`}
                     style={{
                       left: `${activeSelection.box.x * 100}%`,
                       top: `${activeSelection.box.y * 100}%`,
                       width: `${activeSelection.box.w * 100}%`,
                       height: `${activeSelection.box.h * 100}%`,
                     }}
-                  >
-                    <div className="grid h-full w-full grid-cols-3 grid-rows-3">
-                      {Array.from({ length: 9 }).map((_, idx) => (
-                        <div key={idx} className="border border-white/35" />
-                      ))}
-                    </div>
-                  </div>
+                  />
+                )}
+              </>
+            )}
+
+            {/* Live Freehand Lasso Drawing Polygon Overlay */}
+            {activeTool === 'lasso' && lassoPoints.length >= 2 && (
+              <svg
+                viewBox="0 0 100 100"
+                preserveAspectRatio="none"
+                className="pointer-events-none absolute inset-0 z-30 h-full w-full"
+              >
+                <polygon
+                  points={lassoPoints.map((p) => `${p.x * 100},${p.y * 100}`).join(' ')}
+                  fill="rgba(255,255,255,0.18)"
+                  stroke="#111111"
+                  strokeWidth="0.6"
+                  strokeDasharray="2 1.2"
+                />
+                <polygon
+                  points={lassoPoints.map((p) => `${p.x * 100},${p.y * 100}`).join(' ')}
+                  fill="none"
+                  stroke="#ffffff"
+                  strokeWidth="0.4"
+                  strokeDasharray="2 1.2"
+                />
+              </svg>
+            )}
+
+            {/* Exact Pixel Alpha Mask Overlays (for AI Matte / Pixel-Flow / SlimSAM segments) */}
+            {(activeTool === 'select' || activeTool === 'sam-point') &&
+              maskDisplayMode !== 'outline' &&
+              segments.map((seg) => {
+                if (!seg.visible || seg.isGroup || !seg.maskDataUrl) return null;
+                const isSelected = selectedSegmentIds.includes(seg.id);
+                const isHovered = hoveredSegmentId === seg.id;
+                if (!isSelected && !isHovered) return null;
+                return (
                   <div
-                    className="pointer-events-auto absolute bottom-3 left-1/2 z-40 flex -translate-x-1/2 items-center gap-1.5 rounded-full bg-white px-2.5 py-1 shadow-md"
-                    onPointerDown={(e) => e.stopPropagation()}
-                  >
-                    {onSmartCrop && (
-                      <button
-                        type="button"
-                        onClick={onSmartCrop}
-                        className="rounded-full px-2 py-0.5 text-[11px] font-medium text-[#111111] hover:bg-[#F2F2F4]"
-                      >
-                        AI Smart Crop
-                      </button>
-                    )}
-                    {onApplyCrop && (
-                      <button
-                        type="button"
-                        onClick={onApplyCrop}
-                        className="rounded-full bg-[#111111] px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-[#27272A]"
-                      >
-                        Apply Crop
-                      </button>
-                    )}
-                    {onCancelCrop && (
-                      <button
-                        type="button"
-                        onClick={onCancelCrop}
-                        className="rounded-full px-2 py-0.5 text-[11px] text-[#52525B] hover:bg-[#F2F2F4]"
-                      >
-                        Cancel
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )}
-              {activeTool !== 'crop' && (
-                <div
-                  className={`pointer-events-none absolute border-2 border-dashed border-white shadow-[0_0_0_1px_rgba(0,0,0,0.65)] ${
-                    activeSelection.type === 'ellipse' ? 'rounded-full' : 'rounded-sm'
-                  }`}
-                  style={{
-                    left: `${activeSelection.box.x * 100}%`,
-                    top: `${activeSelection.box.y * 100}%`,
-                    width: `${activeSelection.box.w * 100}%`,
-                    height: `${activeSelection.box.h * 100}%`,
-                  }}
-                />
-              )}
-            </>
-          )}
+                    key={`mask_${seg.id}`}
+                    data-testid={`pixel-mask-overlay-${seg.name.toLowerCase().replace(/\s+/g, '-')}`}
+                    className="pointer-events-none absolute inset-0 z-20 transition-opacity duration-100"
+                    style={{
+                      backgroundColor: isSelected ? 'rgba(6, 182, 212, 0.36)' : 'rgba(6, 182, 212, 0.22)',
+                      maskImage: `url(${seg.maskDataUrl})`,
+                      maskSize: '100% 100%',
+                      maskRepeat: 'no-repeat',
+                      WebkitMaskImage: `url(${seg.maskDataUrl})`,
+                      WebkitMaskSize: '100% 100%',
+                      WebkitMaskRepeat: 'no-repeat',
+                    }}
+                  />
+                );
+              })}
 
-          {/* Live Freehand Lasso Drawing Polygon Overlay */}
-          {activeTool === 'lasso' && lassoPoints.length >= 2 && (
-            <svg
-              viewBox="0 0 100 100"
-              preserveAspectRatio="none"
-              className="pointer-events-none absolute inset-0 z-30 h-full w-full"
-            >
-              <polygon
-                points={lassoPoints.map((p) => `${p.x * 100},${p.y * 100}`).join(' ')}
-                fill="rgba(255,255,255,0.18)"
-                stroke="#111111"
-                strokeWidth="0.6"
-                strokeDasharray="2 1.2"
-              />
-              <polygon
-                points={lassoPoints.map((p) => `${p.x * 100},${p.y * 100}`).join(' ')}
-                fill="none"
-                stroke="#ffffff"
-                strokeWidth="0.4"
-                strokeDasharray="2 1.2"
-              />
-            </svg>
-          )}
-
-          {/* Exact Pixel Alpha Mask Overlays (for AI Matte / Pixel-Flow / SlimSAM segments) */}
-          {(activeTool === 'select' || activeTool === 'sam-point') &&
-            maskDisplayMode !== 'outline' &&
-            segments.map((seg) => {
-              if (!seg.visible || seg.isGroup || !seg.maskDataUrl) return null;
-              const isSelected = selectedSegmentIds.includes(seg.id);
-              const isHovered = hoveredSegmentId === seg.id;
-              if (!isSelected && !isHovered) return null;
-              return (
-                <div
-                  key={`mask_${seg.id}`}
-                  data-testid={`pixel-mask-overlay-${seg.name.toLowerCase().replace(/\s+/g, '-')}`}
-                  className="pointer-events-none absolute inset-0 z-20 transition-opacity duration-100"
-                  style={{
-                    backgroundColor: isSelected ? 'rgba(6, 182, 212, 0.36)' : 'rgba(6, 182, 212, 0.22)',
-                    maskImage: `url(${seg.maskDataUrl})`,
-                    maskSize: '100% 100%',
-                    maskRepeat: 'no-repeat',
-                    WebkitMaskImage: `url(${seg.maskDataUrl})`,
-                    WebkitMaskSize: '100% 100%',
-                    WebkitMaskRepeat: 'no-repeat',
-                  }}
-                />
-              );
-            })}
-
-          {/* Grok-style interactive Silhouette Polygon Masks & Sharp Spike Contours */}
-          {(activeTool === 'select' || activeTool === 'sam-point') && segments.length > 0 && (
-            <svg
-              viewBox="0 0 100 100"
-              preserveAspectRatio="none"
-              className="pointer-events-none absolute inset-0 z-20 h-full w-full"
-            >
-              {sortSegmentsForOverlay(segments).map((seg) => {
-                if (!seg.visible || seg.isGroup) return null;
+            {/* Grok-style interactive Silhouette Polygon Masks & Sharp Spike Contours */}
+            {(activeTool === 'select' || activeTool === 'sam-point') && segments.length > 0 && (
+              <svg
+                viewBox="0 0 100 100"
+                preserveAspectRatio="none"
+                className="pointer-events-none absolute inset-0 z-20 h-full w-full"
+              >
+                {sortSegmentsForOverlay(segments).map((seg) => {
+                  if (!seg.visible || seg.isGroup) return null;
+                  const poly =
+                    seg.polygon && seg.polygon.length >= 3
+                      ? seg.polygon
+                      : buildFallbackContour(seg.bbox, 14);
+                  const isSharp =
+                    seg.contourStyle === 'sharp' ||
+                    seg.maskEngine === 'fal-matte' ||
+                    seg.maskEngine === 'pixel-flow' ||
+                    seg.maskEngine === 'decision-som';
+                  const d = polygonToSvgPath(poly, isSharp);
+                  const isHighlighted = highlightedIds.has(seg.id);
+                  const isSelected = selectedSegmentIds.includes(seg.id);
+                  const showFill =
+                    maskDisplayMode !== 'outline' && !seg.maskDataUrl;
+                  const showStroke = maskDisplayMode !== 'mask' && isHighlighted;
+                  return (
+                    <path
+                      key={seg.id}
+                      d={d}
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`Select segment ${seg.name}`}
+                      onMouseEnter={() => onHoverSegment(seg.id)}
+                      onMouseLeave={() => onHoverSegment(null)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (didDragPanRef.current) {
+                          didDragPanRef.current = false;
+                          return;
+                        }
+                        onSelectSegment(seg.id);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          onSelectSegment(seg.id);
+                        }
+                      }}
+                      vectorEffect="non-scaling-stroke"
+                      className="pointer-events-auto cursor-pointer transition-all duration-100 focus:outline-none"
+                      fill={
+                        showFill
+                          ? isSelected
+                            ? 'rgba(255,255,255,0.16)'
+                            : isHighlighted
+                              ? 'rgba(255,255,255,0.10)'
+                              : 'rgba(255,255,255,0.001)'
+                          : 'rgba(255,255,255,0.001)'
+                      }
+                      stroke={showStroke ? '#ffffff' : 'transparent'}
+                      strokeWidth={isSelected ? 2 : 1.5}
+                      strokeLinejoin={isSharp ? 'miter' : 'round'}
+                      style={
+                        showStroke
+                          ? { filter: 'drop-shadow(0 0 2px rgba(17,17,17,0.9))' }
+                          : undefined
+                      }
+                    />
+                  );
+                })}
+              </svg>
+            )}
+            {showSegmentLabels &&
+              (activeTool === 'select' || activeTool === 'sam-point') &&
+              segments.map((seg) => {
+                if (!seg.visible || seg.isGroup || !highlightedIds.has(seg.id)) return null;
+                if (
+                  seg.isCustomLasso &&
+                  selectedSegments.length === 1 &&
+                  selectedSegments[0].id === seg.id
+                ) {
+                  return null;
+                }
                 const poly =
                   seg.polygon && seg.polygon.length >= 3
                     ? seg.polygon
                     : buildFallbackContour(seg.bbox, 14);
-                const isSharp =
-                  seg.contourStyle === 'sharp' ||
-                  seg.maskEngine === 'fal-matte' ||
-                  seg.maskEngine === 'pixel-flow' ||
-                  seg.maskEngine === 'decision-som';
-                const d = polygonToSvgPath(poly, isSharp);
-                const isHighlighted = highlightedIds.has(seg.id);
-                const isSelected = selectedSegmentIds.includes(seg.id);
-                const showFill =
-                  maskDisplayMode !== 'outline' && !seg.maskDataUrl;
-                const showStroke = maskDisplayMode !== 'mask' && isHighlighted;
+                // Keep tall garment labels cleanly centered inside the torso so they never cover the face
+                const anchor =
+                  seg.category === 'clothing' && seg.bbox.h >= 0.14
+                    ? { x: seg.bbox.x + seg.bbox.w * 0.5, y: seg.bbox.y + seg.bbox.h * 0.34 }
+                    : findPolygonLabelAnchor(poly, seg.bbox);
+                const placement = getSegmentLabelPlacement(anchor);
                 return (
-                  <path
-                    key={seg.id}
-                    d={d}
-                    role="button"
-                    tabIndex={0}
-                    aria-label={`Select segment ${seg.name}`}
-                    onMouseEnter={() => onHoverSegment(seg.id)}
-                    onMouseLeave={() => onHoverSegment(null)}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (didDragPanRef.current) {
-                        didDragPanRef.current = false;
-                        return;
-                      }
-                      onSelectSegment(seg.id);
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        onSelectSegment(seg.id);
-                      }
-                    }}
-                    vectorEffect="non-scaling-stroke"
-                    className="pointer-events-auto cursor-pointer transition-all duration-100 focus:outline-none"
-                    fill={
-                      showFill
-                        ? isSelected
-                          ? 'rgba(255,255,255,0.16)'
-                          : isHighlighted
-                          ? 'rgba(255,255,255,0.10)'
-                          : 'rgba(255,255,255,0.001)'
-                        : 'rgba(255,255,255,0.001)'
-                    }
-                    stroke={showStroke ? '#ffffff' : 'transparent'}
-                    strokeWidth={isSelected ? 2 : 1.5}
-                    strokeLinejoin={isSharp ? 'miter' : 'round'}
-                    style={
-                      showStroke
-                        ? { filter: 'drop-shadow(0 0 2px rgba(17,17,17,0.9))' }
-                        : undefined
-                    }
-                  />
+                  <span
+                    key={`label_${seg.id}`}
+                    className="pointer-events-none absolute z-30 whitespace-nowrap rounded-md bg-[#111111] px-2.5 py-1 text-[11px] font-medium text-white shadow-md"
+                    style={placement}
+                  >
+                    {seg.name}
+                  </span>
                 );
               })}
-            </svg>
-          )}
-          {showSegmentLabels &&
-            (activeTool === 'select' || activeTool === 'sam-point') &&
-            segments.map((seg) => {
-              if (!seg.visible || seg.isGroup || !highlightedIds.has(seg.id)) return null;
-              if (
-                seg.isCustomLasso &&
-                selectedSegments.length === 1 &&
-                selectedSegments[0].id === seg.id
-              ) {
-                return null;
-              }
-              const poly =
-                seg.polygon && seg.polygon.length >= 3
-                  ? seg.polygon
-                  : buildFallbackContour(seg.bbox, 14);
-              // Keep tall garment labels cleanly centered inside the torso so they never cover the face
-              const anchor =
-                seg.category === 'clothing' && seg.bbox.h >= 0.14
-                  ? { x: seg.bbox.x + seg.bbox.w * 0.5, y: seg.bbox.y + seg.bbox.h * 0.34 }
-                  : findPolygonLabelAnchor(poly, seg.bbox);
-              const placement = getSegmentLabelPlacement(anchor);
-              return (
-                <span
-                  key={`label_${seg.id}`}
-                  className="pointer-events-none absolute z-30 whitespace-nowrap rounded-md bg-[#111111] px-2.5 py-1 text-[11px] font-medium text-white shadow-md"
-                  style={placement}
-                >
-                  {seg.name}
-                </span>
-              );
-            })}
 
-          {/* Inline Floating Lasso Popup: Auto-Fill Patch OR Edit this region */}
-          {selectedSegments.length === 1 &&
-            selectedSegments[0].isCustomLasso &&
-            (activeTool === 'select' || activeTool === 'sam-point') && (() => {
-              const lassoSeg = selectedSegments[0];
-              const leftPct = Math.min(64, Math.max(4, (lassoSeg.bbox.x + lassoSeg.bbox.w * 0.5) * 100 - 16));
-              const topPct =
-                lassoSeg.bbox.y + lassoSeg.bbox.h < 0.72
-                  ? (lassoSeg.bbox.y + lassoSeg.bbox.h) * 100 + 2
-                  : Math.max(6, lassoSeg.bbox.y * 100 - 14);
-              return (
-                <div
-                  data-testid="lasso-action-popup"
-                  onClick={(e) => e.stopPropagation()}
-                  onPointerDown={(e) => e.stopPropagation()}
-                  className="absolute z-40 w-[268px] rounded-xl border border-[#E5E5E7] bg-white p-2 shadow-lg space-y-1.5"
-                  style={{ left: `${leftPct}%`, top: `${topPct}%` }}
-                >
-                  <div className="flex items-center justify-between gap-1 px-0.5">
-                    <span className="text-[11px] font-semibold text-[#111111] truncate">
-                      {lassoSeg.name}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setLassoEditOpen(false);
-                        setLassoEditPrompt('');
-                        onQuickSegmentRemove();
-                      }}
-                      aria-label="Delete lasso region"
-                      title="Auto-fill & remove"
-                      className="rounded p-0.5 text-[#71717A] hover:bg-[#FEE2E2] hover:text-[#DC2626]"
-                    >
-                      <Trash2 className="h-3 w-3" />
-                    </button>
-                  </div>
+            {/* Inline Floating Lasso Popup: Auto-Fill Patch OR Edit this region */}
+            {selectedSegments.length === 1 &&
+              selectedSegments[0].isCustomLasso &&
+              (activeTool === 'select' || activeTool === 'sam-point') && (() => {
+                const lassoSeg = selectedSegments[0];
+                const leftPct = Math.min(64, Math.max(4, (lassoSeg.bbox.x + lassoSeg.bbox.w * 0.5) * 100 - 16));
+                const topPct =
+                  lassoSeg.bbox.y + lassoSeg.bbox.h < 0.72
+                    ? (lassoSeg.bbox.y + lassoSeg.bbox.h) * 100 + 2
+                    : Math.max(6, lassoSeg.bbox.y * 100 - 14);
+                return (
+                  <div
+                    data-testid="lasso-action-popup"
+                    onClick={(e) => e.stopPropagation()}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    className="absolute z-40 w-[268px] rounded-xl border border-[#E5E5E7] bg-white p-2 shadow-lg space-y-1.5"
+                    style={{ left: `${leftPct}%`, top: `${topPct}%` }}
+                  >
+                    <div className="flex items-center justify-between gap-1 px-0.5">
+                      <span className="text-[11px] font-semibold text-[#111111] truncate">
+                        {lassoSeg.name}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLassoEditOpen(false);
+                          setLassoEditPrompt('');
+                          onQuickSegmentRemove();
+                        }}
+                        aria-label="Delete lasso region"
+                        title="Auto-fill & remove"
+                        className="rounded p-0.5 text-[#71717A] hover:bg-[#FEE2E2] hover:text-[#DC2626]"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
 
-                  <div className="grid grid-cols-2 gap-1.5">
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => {
-                        setLassoEditOpen(false);
-                        if (onAutoFillLasso) onAutoFillLasso(lassoSeg.id);
-                        else onQuickSegmentRemove();
-                      }}
-                      className="flex h-7 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-[#E5E5E7] bg-[#F7F7F8] px-2 text-[11px] font-medium text-[#111111] hover:border-[#111111] hover:bg-white disabled:opacity-40"
-                    >
-                      <Eraser className="h-3 w-3 shrink-0" />
-                      Auto-fill patch
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setLassoEditOpen((v) => !v)}
-                      className={`flex h-7 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-2 text-[11px] font-medium transition-colors ${
-                        lassoEditOpen
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => {
+                          setLassoEditOpen(false);
+                          if (onAutoFillLasso) onAutoFillLasso(lassoSeg.id);
+                          else onQuickSegmentRemove();
+                        }}
+                        className="flex h-7 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-[#E5E5E7] bg-[#F7F7F8] px-2 text-[11px] font-medium text-[#111111] hover:border-[#111111] hover:bg-white disabled:opacity-40"
+                      >
+                        <Eraser className="h-3 w-3 shrink-0" />
+                        Auto-fill patch
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setLassoEditOpen((v) => !v)}
+                        className={`flex h-7 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-2 text-[11px] font-medium transition-colors ${lassoEditOpen
                           ? 'bg-[#111111] text-white'
                           : 'border border-[#E5E5E7] bg-white text-[#111111] hover:border-[#111111]'
-                      }`}
-                    >
-                      <Pencil className="h-3 w-3 shrink-0" />
-                      Edit area
-                    </button>
-                  </div>
-
-                  {lassoEditOpen && (
-                    <form
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        const p = lassoEditPrompt.trim();
-                        if (!p || isBusy) return;
-                        setLassoEditPrompt('');
-                        setLassoEditOpen(false);
-                        if (onSubmitLassoEdit) onSubmitLassoEdit(lassoSeg.id, p);
-                        else onSubmitPrompt(p);
-                      }}
-                      className="flex items-center gap-1 pt-0.5"
-                    >
-                      <input
-                        type="text"
-                        autoFocus
-                        value={lassoEditPrompt}
-                        onChange={(e) => setLassoEditPrompt(e.target.value)}
-                        placeholder="Edit inside lasso…"
-                        aria-label="Edit lasso area prompt"
-                        className="h-7 min-w-0 flex-1 rounded-lg border border-[#E5E5E7] bg-white px-2 text-[11px] text-[#111111] outline-none focus:border-[#111111]"
-                      />
-                      <button
-                        type="submit"
-                        disabled={!lassoEditPrompt.trim() || isBusy}
-                        aria-label="Apply lasso edit"
-                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#111111] text-white disabled:opacity-30"
+                          }`}
                       >
-                        <ArrowUp className="h-3 w-3" />
+                        <Pencil className="h-3 w-3 shrink-0" />
+                        Edit area
                       </button>
-                    </form>
-                  )}
-                </div>
-              );
-            })()}
-        </div>
+                    </div>
+
+                    {lassoEditOpen && (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const p = lassoEditPrompt.trim();
+                          if (!p || isBusy) return;
+                          setLassoEditPrompt('');
+                          setLassoEditOpen(false);
+                          if (onSubmitLassoEdit) onSubmitLassoEdit(lassoSeg.id, p);
+                          else onSubmitPrompt(p);
+                        }}
+                        className="flex items-center gap-1 pt-0.5"
+                      >
+                        <input
+                          type="text"
+                          autoFocus
+                          value={lassoEditPrompt}
+                          onChange={(e) => setLassoEditPrompt(e.target.value)}
+                          placeholder="Edit inside lasso…"
+                          aria-label="Edit lasso area prompt"
+                          className="h-7 min-w-0 flex-1 rounded-lg border border-[#E5E5E7] bg-white px-2 text-[11px] text-[#111111] outline-none focus:border-[#111111]"
+                        />
+                        <button
+                          type="submit"
+                          disabled={!lassoEditPrompt.trim() || isBusy}
+                          aria-label="Apply lasso edit"
+                          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#111111] text-white disabled:opacity-30"
+                        >
+                          <ArrowUp className="h-3 w-3" />
+                        </button>
+                      </form>
+                    )}
+                  </div>
+                );
+              })()}
+          </div>
         )}
       </div>
 
@@ -1501,27 +1517,27 @@ export default function StudioCanvas({
               {referenceSlots
                 .filter((slot) => slot.dataUrl?.trim())
                 .map((slot) => (
-                <div
-                  key={slot.id}
-                  className="relative h-12 w-12 overflow-hidden rounded-xl border border-[#ECECEF] bg-[#F7F7F8]"
-                >
-                  <img
-                    src={slot.dataUrl}
-                    alt={slot.name}
-                    className="h-full w-full object-cover"
-                  />
-                  {onRemoveReference && (
-                    <button
-                      type="button"
-                      onClick={() => onRemoveReference(slot.id)}
-                      aria-label={`Remove ${slot.name}`}
-                      className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-[#111111]/85 text-white"
-                    >
-                      <X className="h-2.5 w-2.5" />
-                    </button>
-                  )}
-                </div>
-              ))}
+                  <div
+                    key={slot.id}
+                    className="relative h-12 w-12 overflow-hidden rounded-xl border border-[#ECECEF] bg-[#F7F7F8]"
+                  >
+                    <img
+                      src={slot.dataUrl}
+                      alt={slot.name}
+                      className="h-full w-full object-cover"
+                    />
+                    {onRemoveReference && (
+                      <button
+                        type="button"
+                        onClick={() => onRemoveReference(slot.id)}
+                        aria-label={`Remove ${slot.name}`}
+                        className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-[#111111]/85 text-white"
+                      >
+                        <X className="h-2.5 w-2.5" />
+                      </button>
+                    )}
+                  </div>
+                ))}
             </div>
           )}
 
@@ -1565,8 +1581,8 @@ export default function StudioCanvas({
                 generationMode === 'text_to_image'
                   ? 'Describe an image or paste a reference...'
                   : selectedSegments.length > 0
-                  ? `Edit ${selectedSegments.map((s) => s.name).join(', ')}...`
-                  : 'Describe your edit or paste a reference...'
+                    ? `Edit ${selectedSegments.map((s) => s.name).join(', ')}...`
+                    : 'Describe your edit or paste a reference...'
               }
               aria-label="Edit or generate prompt"
               className="min-w-[100px] sm:min-w-[140px] flex-1 bg-transparent px-1.5 text-[13.5px] text-[#111111] placeholder:text-[#5F6368] focus:outline-none"
@@ -1578,11 +1594,10 @@ export default function StudioCanvas({
                   type="button"
                   onClick={() => onGenerationModeChange('text_to_image')}
                   aria-pressed={generationMode === 'text_to_image'}
-                  className={`rounded-full px-2 py-1 transition-colors whitespace-nowrap ${
-                    generationMode === 'text_to_image'
-                      ? 'bg-[#F2F2F4] font-semibold text-[#111111]'
-                      : 'text-[#5F6368] hover:text-[#111111]'
-                  }`}
+                  className={`rounded-full px-2 py-1 transition-colors whitespace-nowrap ${generationMode === 'text_to_image'
+                    ? 'bg-[#F2F2F4] font-semibold text-[#111111]'
+                    : 'text-[#5F6368] hover:text-[#111111]'
+                    }`}
                 >
                   Create
                 </button>
@@ -1590,11 +1605,10 @@ export default function StudioCanvas({
                   type="button"
                   onClick={() => onGenerationModeChange('image_edit')}
                   aria-pressed={generationMode === 'image_edit'}
-                  className={`rounded-full px-2 py-1 transition-colors whitespace-nowrap ${
-                    generationMode === 'image_edit'
-                      ? 'bg-[#F2F2F4] font-semibold text-[#111111]'
-                      : 'text-[#5F6368] hover:text-[#111111]'
-                  }`}
+                  className={`rounded-full px-2 py-1 transition-colors whitespace-nowrap ${generationMode === 'image_edit'
+                    ? 'bg-[#F2F2F4] font-semibold text-[#111111]'
+                    : 'text-[#5F6368] hover:text-[#111111]'
+                    }`}
                 >
                   Edit
                 </button>
@@ -1626,11 +1640,10 @@ export default function StudioCanvas({
                 aria-label="Toggle identity preservation"
                 aria-pressed={protectIdentity}
                 title={protectIdentity ? 'Identity lock on' : 'Identity lock off'}
-                className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors ${
-                  protectIdentity
-                    ? 'bg-[#F2F2F4] text-[#111111]'
-                    : 'text-[#5F6368] hover:bg-[#F5F5F7] hover:text-[#111111]'
-                }`}
+                className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors ${protectIdentity
+                  ? 'bg-[#F2F2F4] text-[#111111]'
+                  : 'text-[#5F6368] hover:bg-[#F5F5F7] hover:text-[#111111]'
+                  }`}
               >
                 <Shield className="h-3.5 w-3.5" />
               </button>
