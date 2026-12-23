@@ -672,24 +672,160 @@ export function pickFallbackModel(params: {
   return order.find((m) => !attempted.has(m)) ?? null;
 }
 
+export interface RetryAttemptMemory {
+  pass: number;
+  model?: string;
+  score?: number;
+  issue?: string;
+  reason?: string;
+  userNote?: string;
+}
+
 /**
- * Anchors retry prompts directly to the locked creative goal so multi-round
- * retries never drift away from the user's original intent.
+ * Anchors retry prompts directly to the locked creative goal AND full pass-by-pass
+ * context memory so Pass 2 and Pass 3 never forget the character identity, previous
+ * image, or flaws already caught in earlier attempts.
  */
 export function buildGoalAnchoredRetryPrompt(params: {
   goalPrompt: string;
   review: ReviewDecisionResult | null;
   repairInstruction?: string;
+  attemptHistory?: RetryAttemptMemory[];
+  hasPreviousImageAnchor?: boolean;
+  userFeedbackNote?: string;
 }): string {
   const base = params.goalPrompt.trim();
-  const parts = [base];
+  const parts = [`LOCKED GOAL (never drop or alter the requested character/subject): ${base}`];
+
+  if (params.hasPreviousImageAnchor) {
+    parts.push(
+      'PREVIOUS IMAGE ANCHOR: Keep the EXACT same character identity, face likeness, hair, art style, and everything that already worked in the attached previous image. Do NOT redraw a random different person or stranger.'
+    );
+  }
+
+  if (params.attemptHistory && params.attemptHistory.length > 0) {
+    const historyLines = params.attemptHistory.map((h) => {
+      const meta = [
+        h.score !== undefined ? `${h.score}/100` : '',
+        h.issue ? `issue: ${h.issue.replace(/_/g, ' ')}` : '',
+        h.reason ? `note: ${h.reason}` : '',
+        h.userNote ? `USER FEEDBACK: "${h.userNote}"` : '',
+      ]
+        .filter(Boolean)
+        .join(' | ');
+      return `- Pass ${h.pass}${h.model ? ` (${h.model})` : ''}: ${meta || 'attempted'}`;
+    });
+    parts.push(
+      `CONTEXT MEMORY (do NOT repeat mistakes from earlier passes):\n${historyLines.join('\n')}`
+    );
+  }
+
+  if (params.userFeedbackNote?.trim()) {
+    parts.push(
+      `USER REQUESTED FIX (highest priority): ${params.userFeedbackNote.trim()}`
+    );
+  }
   if (params.review) {
     parts.push(
-      `Strictly satisfy every element requested above (${params.review.detectedIssue.replace(/_/g, ' ')} fix).`
+      `QA FOCUS: Strictly satisfy every element requested above (${params.review.detectedIssue.replace(/_/g, ' ')} fix).`
     );
   }
   if (params.repairInstruction?.trim()) {
     parts.push(params.repairInstruction.trim());
   }
-  return parts.join(' ');
+  return parts.join('\n');
+}
+
+export interface HierarchyEditSegmentInput {
+  id: string;
+  name: string;
+  category: string;
+  parentId?: string;
+  isGroup?: boolean;
+  protected?: boolean;
+  locked?: boolean;
+}
+
+export interface HierarchyEditContext {
+  enrichedPrompt: string;
+  contractRules: string[];
+  parentName?: string;
+  excludedNames: string[];
+  protectedNames: string[];
+}
+
+/**
+ * Grounds a segment edit inside the full picture and segment hierarchy so the
+ * image editor & QA verifier never blindly recolor adjacent cement, background,
+ * skin, hands, shoes, or neighboring clothing that happen to overlap the mask.
+ */
+export function buildHierarchyAwareSegmentEditPrompt(params: {
+  userPrompt: string;
+  targetSegment: HierarchyEditSegmentInput;
+  allSegments: HierarchyEditSegmentInput[];
+}): HierarchyEditContext {
+  const { userPrompt, targetSegment, allSegments } = params;
+  const parent = targetSegment.parentId
+    ? allSegments.find((s) => s.id === targetSegment.parentId)
+    : undefined;
+  const others = allSegments.filter(
+    (s) => s.id !== targetSegment.id && !s.isGroup
+  );
+  const excludedNames = Array.from(new Set(others.map((s) => s.name.trim()).filter(Boolean))).slice(0, 14);
+  const protectedNames = Array.from(
+    new Set(
+      others
+        .filter((s) => s.protected || s.locked)
+        .map((s) => s.name.trim())
+        .filter(Boolean)
+    )
+  ).slice(0, 8);
+
+  const isBackgroundTarget = targetSegment.category === 'background';
+  const targetLabel = parent
+    ? `"${targetSegment.name}" (part of "${parent.name}", category: ${targetSegment.category})`
+    : `"${targetSegment.name}" (category: ${targetSegment.category})`;
+
+  const lines: string[] = [
+    `USER EDIT REQUEST: ${userPrompt.trim()}`,
+    `HIERARCHY & TARGET LOCK: Use the full-scene reference image for complete context. Apply this edit ONLY to the actual physical object ${targetLabel}.`,
+  ];
+
+  if (excludedNames.length > 0) {
+    lines.push(
+      `KEEP 100% UNCHANGED (do not recolor, whiten, tint, erase, or modify): ${excludedNames.join(', ')}.`
+    );
+  }
+  if (protectedNames.length > 0) {
+    lines.push(
+      `IDENTITY-PROTECTED REGIONS (strictly preserve original pixels): ${protectedNames.join(', ')}.`
+    );
+  }
+  lines.push(
+    isBackgroundTarget
+      ? 'ANTI-BLEED RULE: Edit ONLY the background surfaces themselves (wall, concrete, floor, sky). Keep the ENTIRE foreground subject, clothing, face, skin, hands, watch, and shoes 100% untouched even if any part of the crop/mask overlaps them.'
+      : `ANTI-BLEED RULE: Even if the crop or mask accidentally overlaps nearby background cement, walls, floor, concrete, shadows, sky, skin, hands, face, watch, shoes, or other clothing, DO NOT recolor or alter those surrounding pixels. Edit ONLY "${targetSegment.name}" itself.`
+  );
+
+  const contractRules: string[] = [
+    `Target ONLY "${targetSegment.name}" (${targetSegment.category}); keep every non-target element unchanged.`,
+  ];
+  if (excludedNames.length > 0) {
+    contractRules.push(
+      `Zero color/edit bleed onto: ${excludedNames.slice(0, 8).join(', ')}.`
+    );
+  }
+  if (isBackgroundTarget) {
+    contractRules.push('Foreground person, hands, skin, watch, clothing, and shoes must stay untouched.');
+  } else {
+    contractRules.push('Background walls, cement, floor, and shadows must NOT be recolored or altered.');
+  }
+
+  return {
+    enrichedPrompt: lines.join('\n'),
+    contractRules,
+    parentName: parent?.name,
+    excludedNames,
+    protectedNames,
+  };
 }

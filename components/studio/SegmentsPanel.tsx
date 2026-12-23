@@ -57,6 +57,7 @@ interface SegmentsPanelProps {
   onRevertSegmentCommit?: (segmentId: string, commitId: string) => void;
   onRunNeuralSam?: () => void;
   onPrecisionMaskSegment?: (segmentId: string) => void;
+  onMaskWholePerson?: () => void;
   segmentEngine?: SegmentEngineMode;
   isSamLoading?: boolean;
   samStatus?: string | null;
@@ -95,6 +96,7 @@ export default function SegmentsPanel({
   onRevertSegmentCommit,
   onRunNeuralSam,
   onPrecisionMaskSegment,
+  onMaskWholePerson,
   segmentEngine = 'fal-matte',
   isSamLoading = false,
   samStatus = null,
@@ -319,10 +321,19 @@ export default function SegmentsPanel({
                   type="button"
                   data-testid="precision-mask-selected-btn"
                   disabled={isSamLoading}
+                  title={
+                    segmentEngine === 'decision-som'
+                      ? 'Re-mask selected part with 3× zoomed SoM Oracle'
+                      : segmentEngine === 'pixel-flow'
+                      ? 'Refine with local Pixel-Flow ink tracker'
+                      : 'Re-mask selected part with AI Binary Matte'
+                  }
                   onClick={() => onPrecisionMaskSegment(activeSeg.id)}
                   className="rounded-md bg-[#111111] px-2 py-0.5 text-[10px] font-medium text-white hover:bg-[#27272A] disabled:opacity-40"
                 >
-                  {activeSeg.maskEngine === 'fal-matte' ? 'Re-mask' : 'Mask'}
+                  {activeSeg.maskEngine === 'fal-matte' || activeSeg.maskEngine === 'decision-som'
+                    ? 'Re-mask'
+                    : 'Mask'}
                 </button>
               )}
               <span className="text-[10px] text-[#5F6368]">
@@ -425,7 +436,11 @@ export default function SegmentsPanel({
             type="button"
             data-testid="run-neural-sam-btn"
             onClick={onRunNeuralSam}
-            disabled={!hasImage || isSamLoading || segments.length === 0}
+            disabled={
+              !hasImage ||
+              isSamLoading ||
+              (segmentEngine !== 'decision-som' && segments.length === 0)
+            }
             className="flex h-9 w-full items-center justify-center gap-2 rounded-lg bg-[#111111] px-2 text-[12px] font-medium text-white hover:bg-[#27272A] disabled:opacity-40 transition-colors"
           >
             <Scan className="h-3.5 w-3.5" />
@@ -433,11 +448,26 @@ export default function SegmentsPanel({
               {isSamLoading
                 ? samStatus || 'Masking...'
                 : segmentEngine === 'fal-matte'
-                ? 'Precision Mask (AI Matte)'
+                ? 'AI Matte Loop (Crop + Verify)'
                 : segmentEngine === 'pixel-flow'
                 ? 'Refine (Pixel-Flow)'
-                : 'Refine with SlimSAM (Neural)'}
+                : selectedIds.length === 1
+                ? 'Mask Selected (SoM Oracle)'
+                : 'Segment Scene (SoM Oracle)'}
             </span>
+          </button>
+        )}
+
+        {onMaskWholePerson && (
+          <button
+            type="button"
+            data-testid="mask-whole-person-btn"
+            onClick={onMaskWholePerson}
+            disabled={!hasImage || isSamLoading}
+            className="flex h-9 w-full items-center justify-center gap-2 rounded-lg border border-[#E5E5E7] bg-white px-2 text-[12px] font-medium text-[#111111] hover:bg-[#F7F7F8] disabled:opacity-40 transition-colors"
+          >
+            <Shield className="h-3.5 w-3.5 text-[#5F6368]" />
+            Mask Whole Person (Keep Head + BG)
           </button>
         )}
 

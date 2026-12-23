@@ -123,15 +123,35 @@ export function loadChatSessionsLocal(): StudioChatSession[] {
 export function saveChatSessionsLocal(sessions: StudioChatSession[]): void {
   if (typeof window === 'undefined') return;
   try {
+    // Store lightweight metadata index in localStorage as a fallback only;
+    // full images & blobs live in IndexedDB (`saveChatSessionsIdb`).
     const compact = sessions.slice(0, 15).map((s) => ({
       ...s,
       messages: s.messages.slice(-40).map((m) => ({
         ...m,
         isStreaming: false,
-        // Keep lightweight message metadata; strip very large raw data URLs if needed
+        generatedImageUrl:
+          m.generatedImageUrl && m.generatedImageUrl.length <= 220_000
+            ? m.generatedImageUrl
+            : undefined,
         images: m.images?.map((img) =>
           img.dataUrl.length > 180_000 ? { ...img, dataUrl: '' } : img
         ),
+        worldModel: m.worldModel
+          ? {
+              ...m.worldModel,
+              establishingShotUrl:
+                m.worldModel.establishingShotUrl &&
+                m.worldModel.establishingShotUrl.length > 180_000
+                  ? undefined
+                  : m.worldModel.establishingShotUrl,
+              cameraShots: m.worldModel.cameraShots.map((shot) => ({
+                ...shot,
+                imageUrl:
+                  shot.imageUrl && shot.imageUrl.length > 180_000 ? undefined : shot.imageUrl,
+              })),
+            }
+          : undefined,
       })),
     }));
     window.localStorage.setItem(CHAT_STORAGE_KEY, JSON.stringify(compact));

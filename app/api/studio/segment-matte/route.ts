@@ -9,8 +9,9 @@
  * missing outer spikes or leaking into skin/sky.
  */
 import { NextRequest, NextResponse } from 'next/server';
-import { isFaiKeyConfigured, isFalKeyConfigured } from '@/lib/gemini';
+import { getImageProviderAvailability, runImageWithFallback } from '@/lib/server-image';
 import { sanitizeSecretError } from '@/lib/server-llm';
+import type { AspectRatio } from '@/lib/types';
 
 export const runtime = 'nodejs';
 
@@ -30,10 +31,13 @@ function inferPolarity(targetName: string, dominantColor?: string): 'white_on_bl
 export async function POST(req: NextRequest) {
   let body: {
     imageDataUrl?: string;
+    overlayDataUrl?: string;
     targetName?: string;
     dominantColor?: string;
     aspectRatio?: string;
     polarity?: 'white_on_black' | 'green_on_black';
+    correctionNote?: string;
+    pass?: number;
   };
   try {
     body = (await req.json()) as typeof body;
@@ -42,7 +46,10 @@ export async function POST(req: NextRequest) {
   }
 
   const imageUrl = (body.imageDataUrl ?? '').trim();
-  const targetName = (body.targetName ?? '').trim().slice(0, 64);
+  const overlayUrl = (body.overlayDataUrl ?? '').trim();
+  const targetName = (body.targetName ?? '').trim().slice(0, 120);
+  const correctionNote = (body.correctionNote ?? '').trim().slice(0, 420);
+  const passNum = Math.max(1, Math.min(4, Number(body.pass) || 1));
   if (!imageUrl || !targetName) {
     return NextResponse.json({ error: 'imageDataUrl and targetName are required.' }, { status: 400 });
   }
@@ -56,9 +63,10 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Unsupported image input format.' }, { status: 400 });
   }
 
-  if (!isFalKeyConfigured() && !isFaiKeyConfigured()) {
+  const avail = getImageProviderAvailability();
+  if (avail.activeBackend === 'none') {
     return NextResponse.json(
-      { error: 'FAL_KEY or FAI_API_KEY is required for AI precision matte generation.' },
+      { error: 'No image provider available (FAL/FAI key or local Codex/AGY CLI required).' },
       { status: 503 }
     );
   }
@@ -68,95 +76,71 @@ export async function POST(req: NextRequest) {
     polarity === 'green_on_black'
       ? 'pure flat solid bright chroma green #00FF00'
       : 'pure flat solid #FFFFFF white';
+  const lowerTarget = targetName.toLowerCase();
+  const isWholePerson = /\b(entire person|whole person|full person|person|human|subject|model|full body|man|woman)\b/.test(
+    lowerTarget
+  );
+  const isHeadOrFace = /\b(head|face|hair|portrait)\b/.test(lowerTarget);
+
+  const includeRule = isWholePerson
+    ? `Fill EVERY SINGLE pixel that belongs to "${targetName}" — INCLUDING the ENTIRE head, hair, face, ears, neck, shoulders, jacket/shirt, both sleeves, cuffs, both hands, fingers, watch/accessories, full pants/trousers, and BOTH shoes/feet — with ${fgLabel}. Do NOT cut off the head, hands, watch, or shoes!`
+    : isHeadOrFace
+    ? `Fill EVERY SINGLE pixel that belongs to "${targetName}" (every edge, hair tip, ear, chin, or contour belonging to "${targetName}") with ${fgLabel}.`
+    : `Fill EVERY SINGLE pixel that belongs to "${targetName}" (every sleeve, cuff, collar, zipper, bezel, lug, strap, spike tip, strand, tuft, and outer edge of "${targetName}") with ${fgLabel}.`;
+
+  const excludeRule = isWholePerson
+    ? 'Turn ONLY the surrounding background environment (concrete walls, pillars, ramps, shadows, ground, floor, pavement, sky, clouds, trees, buildings, borders) into pure flat solid #000000 black.'
+    : isHeadOrFace
+    ? 'Turn EVERY OTHER pixel outside this head/face/hair target (clothing, torso, arms, hands, pants, shoes, wall, concrete, floor, sky, background, borders) into pure flat solid #000000 black.'
+    : 'Turn EVERY OTHER pixel in the entire image (skin, face, ear, eyes, neck, hands, pants, shoes, wall, concrete, floor, pedestal, sky, clouds, trees, background, borders — except anything explicitly inside the target named above) into pure flat solid #000000 black.';
+
   const prompt = [
     `Create a pixel-exact binary segmentation mask matte for ONLY "${targetName}".`,
-    `Fill EVERY SINGLE pixel that belongs to "${targetName}" (every single outer spike tip, strand, tuft, edge, and sideburn of "${targetName}") with ${fgLabel}.`,
-    'Turn EVERY OTHER pixel in the entire image (skin, face, ear, eyes, eyebrows, neck, mouth, clothing, sky, clouds, trees, background, borders) into pure flat solid #000000 black.',
+    includeRule,
+    excludeRule,
+    passNum > 1 && correctionNote
+      ? `RECURSIVE QA CORRECTION (Pass ${passNum}): The previous mask attempt failed visual inspection. Fix ALL of these exact errors while keeping everything else pixel-aligned: ${correctionNote}`
+      : '',
     'STRICT ALIGNMENT: Keep the EXACT same camera framing, scale, crop, dimensions, and pixel coordinates as the input image. Do not shift, zoom, or redraw the silhouette.',
     'ZERO gray gradients, ZERO soft glow, ZERO outlines, ZERO text, ZERO watermarks, ZERO extra shapes.',
-  ].join(' ');
+  ]
+    .filter(Boolean)
+    .join(' ');
 
   try {
-    const modelId = 'google/nano-banana-2.1/edit';
-    const validRatio = ['1:1', '16:9', '9:16', '4:3', '3:2', '3:4'].includes(body.aspectRatio ?? '')
+    const validRatio = (['1:1', '16:9', '9:16', '4:3', '3:2', '3:4'].includes(body.aspectRatio ?? '')
       ? body.aspectRatio
-      : '4:3';
+      : '4:3') as AspectRatio;
 
-    let matteUrl: string | null = null;
-    if (isFalKeyConfigured()) {
-      const falRes = await fetch(`https://fal.run/${modelId}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Key ${process.env.FAL_KEY}`,
-        },
-        body: JSON.stringify({
-          prompt,
-          image_urls: [imageUrl],
-          aspect_ratio: validRatio,
-          resolution: '1K',
-        }),
-        signal: req.signal,
-      });
-      if (!falRes.ok) {
-        const errText = await falRes.text().catch(() => '');
-        return NextResponse.json(
-          { error: sanitizeSecretError(`FAL matte failed (${falRes.status}): ${errText.slice(0, 180)}`) },
-          { status: 502 }
-        );
-      }
-      const data = (await falRes.json()) as {
-        images?: Array<{ url?: string }>;
-        image?: { url?: string };
-      };
-      matteUrl = data.images?.[0]?.url ?? data.image?.url ?? null;
-    } else if (isFaiKeyConfigured()) {
-      const faiBase = process.env.FAI_BASE_URL?.replace(/\/$/, '') || 'https://api.fai.ai/v1';
-      const faiRes = await fetch(`${faiBase}/images/edits`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${process.env.FAI_API_KEY}`,
-        },
-        body: JSON.stringify({ prompt, image: imageUrl, model: modelId }),
-        signal: req.signal,
-      });
-      if (!faiRes.ok) {
-        const errText = await faiRes.text().catch(() => '');
-        return NextResponse.json(
-          { error: sanitizeSecretError(`FAI matte failed (${faiRes.status}): ${errText.slice(0, 180)}`) },
-          { status: 502 }
-        );
-      }
-      const data = (await faiRes.json()) as { data?: Array<{ url?: string; b64_json?: string }> };
-      matteUrl =
-        data.data?.[0]?.url ??
-        (data.data?.[0]?.b64_json ? `data:image/png;base64,${data.data[0].b64_json}` : null);
-    }
+    const validOverlay =
+      overlayUrl &&
+      (overlayUrl.startsWith('data:image/png;base64,') ||
+        overlayUrl.startsWith('data:image/jpeg;base64,') ||
+        overlayUrl.startsWith('data:image/webp;base64,'))
+        ? overlayUrl
+        : undefined;
 
-    if (!matteUrl) {
-      return NextResponse.json({ error: 'Matte provider returned no image.' }, { status: 502 });
-    }
-
-    // Proxy back as data URL so browser canvas `getImageData` is never tainted by CORS!
-    let matteDataUrl = matteUrl;
-    if (/^https:\/\//i.test(matteUrl)) {
-      const host = new URL(matteUrl).hostname.toLowerCase();
-      if (host.endsWith('.fal.media') || host === 'fal.media' || host.endsWith('.fal.run')) {
-        const imgRes = await fetch(matteUrl, { redirect: 'error' });
-        if (imgRes.ok) {
-          const ct = (imgRes.headers.get('content-type') ?? 'image/png').split(';')[0].trim();
-          const buf = Buffer.from(await imgRes.arrayBuffer());
-          matteDataUrl = `data:${ct};base64,${buf.toString('base64')}`;
-        }
-      }
-    }
+    const result = await runImageWithFallback({
+      prompt,
+      model: 'google/nano-banana-2.1/edit',
+      mode: 'image_edit',
+      sourceImageUrl: imageUrl,
+      referenceImageUrls: validOverlay ? [validOverlay] : undefined,
+      aspectRatio: validRatio,
+      qualityPreset: 'high',
+      returnDataUrl: true,
+      allowFallback: true,
+      signal: req.signal,
+    });
 
     return NextResponse.json({
-      matteDataUrl,
+      matteDataUrl: result.imageUrl,
       polarity,
       targetName,
-      model: modelId,
+      pass: passNum,
+      model: result.model,
+      provider: result.provider,
+      fallbackUsed: result.fallbackUsed,
     });
   } catch (err) {
     if (req.signal.aborted) {

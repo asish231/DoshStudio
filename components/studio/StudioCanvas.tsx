@@ -105,6 +105,7 @@ interface StudioCanvasProps {
   onApplyCrop?: () => void;
   onCancelCrop?: () => void;
   onSmartCrop?: () => void;
+  onDropChatImage?: (imageUrl: string, label?: string) => void;
   aspectRatio: AspectRatio;
 }
 
@@ -159,7 +160,7 @@ export default function StudioCanvas({
   cloneOrigin = null,
   panOffset = { x: 0, y: 0 },
   zoom = 1,
-  scrollBehavior = 'pan',
+  scrollBehavior = 'zoom',
   maskDisplayMode = 'both',
   showSegmentLabels = true,
   onZoomChange,
@@ -174,10 +175,12 @@ export default function StudioCanvas({
   onApplyCrop,
   onCancelCrop,
   onSmartCrop,
+  onDropChatImage,
   aspectRatio,
 }: StudioCanvasProps) {
   const [splitPos, setSplitPos] = useState(50);
   const [isDrawing, setIsDrawing] = useState(false);
+  const [isChatDragOver, setIsChatDragOver] = useState(false);
   const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null);
   const [panStart, setPanStart] = useState<{ cx: number; cy: number; ox: number; oy: number } | null>(null);
   const [strokePts, setStrokePts] = useState<NormalizedPoint[]>([]);
@@ -192,12 +195,65 @@ export default function StudioCanvas({
   const openImgRef = useRef<HTMLInputElement>(null);
   const zoomRef = useRef(zoom);
   const panRef = useRef(panOffset);
+  const onPanChangeRef = useRef(onPanChange);
+  const didDragPanRef = useRef(false);
+  const panCleanupRef = useRef<(() => void) | null>(null);
   useEffect(() => {
     zoomRef.current = zoom;
   }, [zoom]);
   useEffect(() => {
     panRef.current = panOffset;
   }, [panOffset]);
+  useEffect(() => {
+    onPanChangeRef.current = onPanChange;
+  }, [onPanChange]);
+  useEffect(() => () => {
+    panCleanupRef.current?.();
+  }, []);
+
+  const isInteractiveTarget = (target: EventTarget | null): boolean => {
+    if (!(target instanceof Element)) return false;
+    return Boolean(
+      target.closest(
+        'button, input, textarea, select, a, form, [role="listbox"], [data-testid="lasso-action-popup"], [data-testid="canvas-scrollbar-x"], [data-testid="canvas-scrollbar-y"]'
+      )
+    );
+  };
+
+  const beginPan = (clientX: number, clientY: number) => {
+    panCleanupRef.current?.();
+    const ox = panRef.current.x;
+    const oy = panRef.current.y;
+    didDragPanRef.current = false;
+    setPanStart({ cx: clientX, cy: clientY, ox, oy });
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = ev.clientX - clientX;
+      const dy = ev.clientY - clientY;
+      if (!didDragPanRef.current && Math.hypot(dx, dy) > 4) {
+        didDragPanRef.current = true;
+      }
+      if (!onPanChangeRef.current) return;
+      const curZoom = zoomRef.current;
+      const boundX = Math.max(400, Math.round(520 * Math.max(1, curZoom)));
+      const boundY = Math.max(320, Math.round(380 * Math.max(1, curZoom)));
+      onPanChangeRef.current({
+        x: Math.max(-boundX, Math.min(boundX, Math.round(ox + dx))),
+        y: Math.max(-boundY, Math.min(boundY, Math.round(oy + dy))),
+      });
+    };
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', cleanup);
+      window.removeEventListener('pointercancel', cleanup);
+      panCleanupRef.current = null;
+      setPanStart(null);
+    };
+    panCleanupRef.current = cleanup;
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', cleanup);
+    window.addEventListener('pointercancel', cleanup);
+  };
 
   // Hold Space anywhere outside inputs to grab & pan smoothly with trackpad/mouse
   useEffect(() => {
@@ -220,42 +276,115 @@ export default function StudioCanvas({
     };
   }, []);
 
-  // Native non-passive wheel listener for smooth macOS trackpad pinch-to-zoom & 2-finger pan
+  // Native non-passive wheel & Safari gesture listeners for smooth trackpad pinch,
+  // scroll-up-to-zoom / scroll-down-to-minify, and horizontal/vertical pan on BOTH
+  // blank white canvas and image canvas.
   useEffect(() => {
     const el = mainRef.current;
     if (!el) return;
-    const onWheel = (e: WheelEvent) => {
-      if (!onZoomChange && !onPanChange) return;
-      const shouldZoom = e.ctrlKey || e.metaKey || scrollBehavior === 'zoom';
-      e.preventDefault();
-      if (shouldZoom && onZoomChange) {
-        const curZoom = zoomRef.current;
-        const curPan = panRef.current;
-        const factor = Math.exp(-e.deltaY * 0.0045);
-        const nextZoom = Math.max(0.25, Math.min(6, Number((curZoom * factor).toFixed(3))));
-        if (nextZoom === curZoom) return;
-        const rect = el.getBoundingClientRect();
-        const cx = e.clientX - (rect.left + rect.width / 2);
-        const cy = e.clientY - (rect.top + rect.height / 2);
-        const ratio = nextZoom / curZoom;
-        onZoomChange(nextZoom);
-        if (onPanChange) {
-          onPanChange({
-            x: Math.round(cx - (cx - curPan.x) * ratio),
-            y: Math.round(cy - (cy - curPan.y) * ratio),
-          });
-        }
-      } else if (onPanChange) {
-        const curPan = panRef.current;
+
+    const applyZoomAt = (nextZoomRaw: number, clientX: number, clientY: number) => {
+      if (!onZoomChange) return;
+      const curZoom = zoomRef.current;
+      const curPan = panRef.current;
+      const nextZoom = Math.max(0.25, Math.min(6, Number(nextZoomRaw.toFixed(3))));
+      if (nextZoom === curZoom) return;
+      const rect = el.getBoundingClientRect();
+      const cx = clientX - (rect.left + rect.width / 2);
+      const cy = clientY - (rect.top + rect.height / 2);
+      const ratio = nextZoom / curZoom;
+      const boundX = Math.max(400, Math.round(520 * Math.max(1, nextZoom)));
+      const boundY = Math.max(320, Math.round(380 * Math.max(1, nextZoom)));
+      onZoomChange(nextZoom);
+      if (onPanChange) {
         onPanChange({
-          x: Math.round(curPan.x - e.deltaX),
-          y: Math.round(curPan.y - e.deltaY),
+          x: Math.max(-boundX, Math.min(boundX, Math.round(cx - (cx - curPan.x) * ratio))),
+          y: Math.max(-boundY, Math.min(boundY, Math.round(cy - (cy - curPan.y) * ratio))),
         });
       }
     };
+
+    const onWheel = (e: WheelEvent) => {
+      if (!onZoomChange && !onPanChange) return;
+      e.preventDefault();
+      const isPinch = e.ctrlKey || e.metaKey;
+      const isHorizontalSwipe =
+        !isPinch && !e.shiftKey && Math.abs(e.deltaX) > Math.abs(e.deltaY) * 1.15;
+
+      if (isPinch || (scrollBehavior === 'zoom' && !e.shiftKey && !isHorizontalSwipe)) {
+        // Scroll UP (negative deltaY) zooms IN; scroll DOWN (positive deltaY) zooms OUT / minifies.
+        const sensitivity = isPinch ? 0.008 : 0.0032;
+        const factor = Math.exp(-e.deltaY * sensitivity);
+        applyZoomAt(zoomRef.current * factor, e.clientX, e.clientY);
+      } else if (onPanChange) {
+        const curPan = panRef.current;
+        const curZoom = zoomRef.current;
+        const boundX = Math.max(400, Math.round(520 * Math.max(1, curZoom)));
+        const boundY = Math.max(320, Math.round(380 * Math.max(1, curZoom)));
+        const dx = e.shiftKey && e.deltaX === 0 ? e.deltaY : e.deltaX;
+        const dy = e.shiftKey && e.deltaX === 0 ? 0 : e.deltaY;
+        onPanChange({
+          x: Math.max(-boundX, Math.min(boundX, Math.round(curPan.x - dx))),
+          y: Math.max(-boundY, Math.min(boundY, Math.round(curPan.y - dy))),
+        });
+      }
+    };
+
+    // Safari / WKWebView trackpad pinch gestures
+    let gestureStartZoom = 1;
+    const onGestureStart = (e: Event) => {
+      e.preventDefault();
+      gestureStartZoom = zoomRef.current;
+    };
+    const onGestureChange = (e: Event) => {
+      e.preventDefault();
+      const ge = e as Event & { scale?: number; clientX?: number; clientY?: number };
+      const rect = el.getBoundingClientRect();
+      applyZoomAt(
+        gestureStartZoom * (ge.scale ?? 1),
+        ge.clientX ?? rect.left + rect.width / 2,
+        ge.clientY ?? rect.top + rect.height / 2
+      );
+    };
+
     el.addEventListener('wheel', onWheel, { passive: false });
-    return () => el.removeEventListener('wheel', onWheel);
+    el.addEventListener('gesturestart', onGestureStart, { passive: false });
+    el.addEventListener('gesturechange', onGestureChange, { passive: false });
+    return () => {
+      el.removeEventListener('wheel', onWheel);
+      el.removeEventListener('gesturestart', onGestureStart);
+      el.removeEventListener('gesturechange', onGestureChange);
+    };
   }, [onPanChange, onZoomChange, scrollBehavior]);
+
+  const maxPanX = Math.max(400, Math.round(520 * Math.max(1, zoom)));
+  const maxPanY = Math.max(320, Math.round(380 * Math.max(1, zoom)));
+  const showScrollbars = zoom !== 1 || panOffset.x !== 0 || panOffset.y !== 0;
+
+  const startScrollbarDrag = (axis: 'x' | 'y', e: React.PointerEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    e.preventDefault();
+    const track = e.currentTarget.parentElement;
+    if (!track || !onPanChange) return;
+    const rect = track.getBoundingClientRect();
+    const move = (ev: PointerEvent) => {
+      if (axis === 'x') {
+        const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, rect.width)));
+        const nextX = Math.round((0.5 - frac) * 2 * maxPanX);
+        onPanChange({ x: nextX, y: panRef.current.y });
+      } else {
+        const frac = Math.max(0, Math.min(1, (ev.clientY - rect.top) / Math.max(1, rect.height)));
+        const nextY = Math.round((0.5 - frac) * 2 * maxPanY);
+        onPanChange({ x: panRef.current.x, y: nextY });
+      }
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+  };
 
   const hasImage = currentImageUrl.trim().length > 0;
   const aspectCss =
@@ -296,9 +425,10 @@ export default function StudioCanvas({
   };
 
   const handlePointerDown = (e: React.PointerEvent) => {
-    if (spaceHeld || e.button === 1 || activeTool === 'pan') {
-      e.preventDefault();
-      setPanStart({ cx: e.clientX, cy: e.clientY, ox: panOffset.x, oy: panOffset.y });
+    if (isInteractiveTarget(e.target)) return;
+    if (spaceHeld || e.button === 1 || activeTool === 'pan' || (activeTool === 'select' && e.button === 0)) {
+      if (activeTool !== 'select') e.preventDefault();
+      beginPan(e.clientX, e.clientY);
       return;
     }
     if (activeTool === 'zoom' && onZoomChange) {
@@ -308,7 +438,6 @@ export default function StudioCanvas({
       onZoomChange(next);
       return;
     }
-    if (activeTool === 'select') return;
     const pt = getNormalizedCoords(e);
 
     if (activeTool === 'sam-point' && onMagicWandClick) {
@@ -406,13 +535,7 @@ export default function StudioCanvas({
   };
 
   const handlePointerMove = (e: React.PointerEvent) => {
-    if (panStart && activeTool === 'pan' && onPanChange) {
-      onPanChange({
-        x: panStart.ox + (e.clientX - panStart.cx),
-        y: panStart.oy + (e.clientY - panStart.cy),
-      });
-      return;
-    }
+    if (panStart) return;
 
     const pt = getNormalizedCoords(e);
 
@@ -538,11 +661,77 @@ export default function StudioCanvas({
   return (
     <main
       ref={mainRef}
+      onPointerDown={(e) => {
+        if (isInteractiveTarget(e.target)) return;
+        if (e.button === 0 || e.button === 1) {
+          if (e.target === e.currentTarget || (e.target instanceof Element && e.target.closest('[data-testid="canvas-artboard-stage"]'))) {
+            if (activeTool === 'select' || activeTool === 'pan' || spaceHeld || e.button === 1) {
+              if (e.button === 1) e.preventDefault();
+              beginPan(e.clientX, e.clientY);
+            }
+          }
+        }
+      }}
       onDoubleClick={(e) => {
         if (e.target === e.currentTarget && onFitView) onFitView();
       }}
-      className="relative flex min-w-0 flex-1 flex-col items-center justify-center bg-[#F7F7F8] overflow-hidden"
+      onDragOver={(e) => {
+        const types = Array.from(e.dataTransfer?.types ?? []);
+        if (types.includes('application/x-dodo-image') || types.includes('Files')) {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'copy';
+          if (!isChatDragOver) setIsChatDragOver(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target || !e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setIsChatDragOver(false);
+        }
+      }}
+      onDrop={(e) => {
+        const custom = e.dataTransfer?.getData('application/x-dodo-image');
+        if (custom) {
+          e.preventDefault();
+          setIsChatDragOver(false);
+          try {
+            const parsed = JSON.parse(custom) as { url?: string; label?: string };
+            if (parsed.url && onDropChatImage) {
+              onDropChatImage(parsed.url, parsed.label);
+            }
+          } catch {
+            if (onDropChatImage && (custom.startsWith('data:image/') || /^https?:\/\//.test(custom))) {
+              onDropChatImage(custom, 'Chat image');
+            }
+          }
+          return;
+        }
+        const files = Array.from(e.dataTransfer?.files ?? []).filter((f) => f.type.startsWith('image/'));
+        if (files.length > 0 && onUploadImage) {
+          e.preventDefault();
+          setIsChatDragOver(false);
+          void onUploadImage(files[0]);
+          return;
+        }
+        setIsChatDragOver(false);
+      }}
+      style={{
+        touchAction: 'none',
+        cursor: panStart ? 'grabbing' : undefined,
+      }}
+      className={`relative flex min-w-0 flex-1 flex-col items-center justify-center bg-[#F7F7F8] overflow-hidden ${
+        isChatDragOver ? 'ring-2 ring-inset ring-[#111111]/40 bg-[#EFEFF2]' : ''
+      }`}
     >
+      {isChatDragOver && (
+        <div
+          data-testid="canvas-drop-indicator"
+          className="pointer-events-none absolute inset-4 z-40 flex items-center justify-center rounded-2xl border-2 border-dashed border-[#111111]/40 bg-white/70 backdrop-blur-[2px]"
+        >
+          <span className="rounded-full bg-[#111111] px-4 py-1.5 text-[12px] font-medium text-white shadow-sm">
+            Drop image to place on canvas
+          </span>
+        </div>
+      )}
       {/* Contextual manual tool bar */}
       {showToolBar && (
         <div className="absolute top-3 left-1/2 z-30 flex -translate-x-1/2 items-center gap-3 rounded-xl border border-[#E5E5E7] bg-white px-3.5 py-2 shadow-sm">
@@ -588,12 +777,45 @@ export default function StudioCanvas({
       )}
 
       {/* Center Artboard Frame */}
-      <div className="flex w-full flex-1 items-center justify-center p-6 pb-28 min-h-0">
+      <div
+        data-testid="canvas-artboard-stage"
+        onDoubleClick={(e) => {
+          if (e.target === e.currentTarget && onFitView) onFitView();
+        }}
+        className="flex w-full flex-1 items-center justify-center p-6 pb-28 min-h-0"
+      >
         {!hasImage ? (
           <div
             data-testid="studio-canvas-blank"
-            className="flex max-h-[calc(100vh-220px)] w-full max-w-3xl flex-col items-center justify-center rounded-lg border border-[#E5E5E7] bg-white shadow-sm"
-            style={{ aspectRatio: aspectCss }}
+            onPointerDown={(e) => {
+              if (isInteractiveTarget(e.target)) return;
+              if (e.button === 0 || e.button === 1) {
+                if (activeTool === 'zoom' && onZoomChange && !spaceHeld && e.button === 0) {
+                  const next = e.altKey
+                    ? Math.max(0.25, Number((zoom / 1.25).toFixed(2)))
+                    : Math.min(6, Number((zoom * 1.25).toFixed(2)));
+                  onZoomChange(next);
+                  return;
+                }
+                e.preventDefault();
+                e.stopPropagation();
+                beginPan(e.clientX, e.clientY);
+              }
+            }}
+            className="flex max-h-[calc(100vh-220px)] w-full max-w-3xl flex-col items-center justify-center rounded-lg border border-[#E5E5E7] bg-white shadow-sm select-none will-change-transform"
+            style={{
+              aspectRatio: aspectCss,
+              transform:
+                panOffset.x || panOffset.y || zoom !== 1
+                  ? `translate(${panOffset.x}px, ${panOffset.y}px) scale(${zoom})`
+                  : undefined,
+              transformOrigin: 'center center',
+              cursor: panStart
+                ? 'grabbing'
+                : activeTool === 'zoom' && !spaceHeld
+                ? 'zoom-in'
+                : 'grab',
+            }}
           >
             <button
               type="button"
@@ -633,14 +855,12 @@ export default function StudioCanvas({
                 : undefined,
             transformOrigin: 'center center',
             cursor:
-              spaceHeld || activeTool === 'pan'
-                ? panStart
-                  ? 'grabbing'
-                  : 'grab'
+              panStart
+                ? 'grabbing'
+                : spaceHeld || activeTool === 'pan' || activeTool === 'select'
+                ? 'grab'
                 : activeTool === 'zoom'
                 ? 'zoom-in'
-                : activeTool === 'select'
-                ? 'default'
                 : activeTool === 'text'
                 ? 'text'
                 : 'crosshair',
@@ -987,7 +1207,7 @@ export default function StudioCanvas({
                   seg.contourStyle === 'sharp' ||
                   seg.maskEngine === 'fal-matte' ||
                   seg.maskEngine === 'pixel-flow' ||
-                  seg.maskEngine === 'slimsam';
+                  seg.maskEngine === 'decision-som';
                 const d = polygonToSvgPath(poly, isSharp);
                 const isHighlighted = highlightedIds.has(seg.id);
                 const isSelected = selectedSegmentIds.includes(seg.id);
@@ -1005,6 +1225,10 @@ export default function StudioCanvas({
                     onMouseLeave={() => onHoverSegment(null)}
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (didDragPanRef.current) {
+                        didDragPanRef.current = false;
+                        return;
+                      }
                       onSelectSegment(seg.id);
                     }}
                     onKeyDown={(e) => {
@@ -1052,7 +1276,11 @@ export default function StudioCanvas({
                 seg.polygon && seg.polygon.length >= 3
                   ? seg.polygon
                   : buildFallbackContour(seg.bbox, 14);
-              const anchor = findPolygonLabelAnchor(poly, seg.bbox);
+              // Keep tall garment labels cleanly centered inside the torso so they never cover the face
+              const anchor =
+                seg.category === 'clothing' && seg.bbox.h >= 0.14
+                  ? { x: seg.bbox.x + seg.bbox.w * 0.5, y: seg.bbox.y + seg.bbox.h * 0.34 }
+                  : findPolygonLabelAnchor(poly, seg.bbox);
               const placement = getSegmentLabelPlacement(anchor);
               return (
                 <span
@@ -1169,8 +1397,52 @@ export default function StudioCanvas({
         )}
       </div>
 
+      {/* Interactive Edge Scrollbars for Panning/Scrolling Zoomed Canvas */}
+      {showScrollbars && (
+        <>
+          <div
+            data-testid="canvas-scrollbar-x"
+            aria-label="Horizontal canvas scrollbar"
+            onPointerDown={(e) => {
+              if (!onPanChange) return;
+              const rect = e.currentTarget.getBoundingClientRect();
+              const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+              onPanChange({ x: Math.round((0.5 - frac) * 2 * maxPanX), y: panOffset.y });
+            }}
+            className="absolute bottom-1.5 left-16 right-4 z-20 h-2 rounded-full bg-black/[0.06] cursor-pointer"
+          >
+            <div
+              onPointerDown={(e) => startScrollbarDrag('x', e)}
+              className="absolute top-0 h-2 w-20 -translate-x-1/2 rounded-full bg-black/30 hover:bg-black/50 transition-colors cursor-grab active:cursor-grabbing"
+              style={{
+                left: `${Math.max(8, Math.min(92, 50 - (panOffset.x / (maxPanX * 2)) * 100))}%`,
+              }}
+            />
+          </div>
+          <div
+            data-testid="canvas-scrollbar-y"
+            aria-label="Vertical canvas scrollbar"
+            onPointerDown={(e) => {
+              if (!onPanChange) return;
+              const rect = e.currentTarget.getBoundingClientRect();
+              const frac = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+              onPanChange({ x: panOffset.x, y: Math.round((0.5 - frac) * 2 * maxPanY) });
+            }}
+            className="absolute top-4 bottom-16 right-1.5 z-20 w-2 rounded-full bg-black/[0.06] cursor-pointer"
+          >
+            <div
+              onPointerDown={(e) => startScrollbarDrag('y', e)}
+              className="absolute left-0 h-20 w-2 -translate-y-1/2 rounded-full bg-black/30 hover:bg-black/50 transition-colors cursor-grab active:cursor-grabbing"
+              style={{
+                top: `${Math.max(8, Math.min(92, 50 - (panOffset.y / (maxPanY * 2)) * 100))}%`,
+              }}
+            />
+          </div>
+        </>
+      )}
+
       {/* Bottom Floating Prompt Bar (Grok Imagine style, solid crisp white) */}
-      <div className="pointer-events-none absolute inset-x-0 bottom-5 z-30 flex flex-col items-center px-4">
+      <div className="pointer-events-none absolute inset-x-0 bottom-5 z-30 flex flex-col items-center px-4 md:pl-[156px]">
         {/* Selected segment quick surgical actions */}
         {selectedSegments.length > 0 && (
           <div className="pointer-events-auto mb-2 flex flex-wrap items-center justify-center gap-1.5 rounded-xl border border-[#E5E5E7] bg-white px-2.5 py-1.5 shadow-sm">

@@ -28,7 +28,9 @@ export interface ProviderAvailabilityMap {
 export interface ImageGenAvailability {
   fal: boolean;
   fai: boolean;
-  activeBackend: 'fal-ai' | 'fai-gensdk' | 'none';
+  codex?: boolean;
+  agy?: boolean;
+  activeBackend: 'fal-ai' | 'fai-gensdk' | 'codex-cli' | 'agy-cli' | 'none';
 }
 
 export const DEFAULT_LLM_PROVIDER_PREFERENCE: LlmProviderPreference = 'auto';

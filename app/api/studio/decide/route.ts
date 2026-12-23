@@ -82,6 +82,23 @@ type ArtifactReverifyRequestBody = {
   allowDuplicates?: boolean;
 };
 
+type MaskVerifyRequestBody = {
+  mode: 'mask_verify';
+  originalImageUrl: string;
+  overlayImageUrl: string;
+  targetName: string;
+};
+
+type SelectionReasonRequestBody = {
+  mode: 'selection_reason';
+  originalImageUrl: string;
+  overlayImageUrl: string;
+  targetName: string;
+  targetCategory?: string;
+  userPrompt: string;
+  allSegmentNames?: string[];
+};
+
 async function resolveImageForDecision(
   rawUrl: string
 ): Promise<{ base64: string; mimeType: string } | null> {
@@ -132,7 +149,255 @@ export async function POST(req: NextRequest) {
       | ReviewRequestBody
       | ContractCheckRequestBody
       | WorldReviewRequestBody
-      | ArtifactReverifyRequestBody;
+      | ArtifactReverifyRequestBody
+      | MaskVerifyRequestBody
+      | SelectionReasonRequestBody;
+
+    if (body.mode === 'selection_reason') {
+      const [origParsed, overlayParsed] = await Promise.all([
+        resolveImageForDecision(body.originalImageUrl ?? ''),
+        resolveImageForDecision(body.overlayImageUrl ?? ''),
+      ]);
+      if (!origParsed || !overlayParsed) {
+        return NextResponse.json(
+          { error: 'Valid original and overlay images are required for selection reasoning.' },
+          { status: 400 }
+        );
+      }
+      const targetName = (body.targetName ?? 'selected region').trim().slice(0, 100);
+      const userPrompt = (body.userPrompt ?? '').trim().slice(0, 400);
+      const siblingList = (body.allSegmentNames ?? [])
+        .map((n) => n.trim())
+        .filter(Boolean)
+        .slice(0, 14)
+        .join(', ');
+
+      const res = await decisionsAi.decisions.create({
+        model: 'gemini-decision-2',
+        input: [
+          {
+            type: 'text',
+            text: `Image 1 is the FULL clean scene. Image 2 shows the currently selected mask "${targetName}" (${body.targetCategory ?? 'object'}) tinted light cyan over the scene. Other known segments: ${siblingList || 'none'}. User edit request: "${userPrompt}". Reason carefully about what is REALLY highlighted versus what the user wants edited.`,
+          },
+          { type: 'image', data: origParsed.base64, mime_type: origParsed.mimeType, resolution: 'medium' },
+          { type: 'image', data: overlayParsed.base64, mime_type: overlayParsed.mimeType, resolution: 'medium' },
+        ],
+        questions: {
+          matches_user_intent: {
+            type: 'noul',
+            instructions: `Does the cyan highlighted region accurately represent the exact object the user intends to edit for "${userPrompt}"?`,
+            criteria: {
+              true_description: 'The highlighted pixels match the intended target object.',
+              false_description: 'The highlighted mask is the wrong object, mostly background, or severely corrupted.',
+            },
+          },
+          has_unwanted_spill: {
+            type: 'noul',
+            instructions: 'Does the cyan highlight accidentally include non-target things that should NOT be edited (e.g. head/face, hands, concrete wall, floor, background, watch, shoes, or another garment)?',
+            criteria: {
+              true_description: 'Noticeable non-target pixels are inside the cyan mask.',
+              false_description: 'Only the target object is inside the cyan mask.',
+            },
+          },
+          missing_target_part: {
+            type: 'noul',
+            instructions: 'Is an essential part of the intended object missing from the cyan highlight (e.g. missing head/face on a person, missing sleeve/collar on a jacket, missing shoe)?',
+            criteria: {
+              true_description: 'Clear visible part of the target is unmasked.',
+              false_description: 'Full target is covered.',
+            },
+          },
+          edit_strategy: {
+            type: 'choice',
+            instructions: 'How should the AI execute this edit safely and accurately given the full picture vs the highlighted selection?',
+            criteria: {
+              safe_in_place: 'Selection is accurate; run normal masked edit in-place.',
+              in_place_strict_guard: 'Selection is usable with minor edge/overlap; run masked edit with strict full-scene keep-unchanged rules.',
+              full_scene_edit_guided: 'Selection spills onto wrong objects (e.g. background/hands/head) or misses key parts; edit using the FULL clean picture with explicit semantic target targeting instead of blind mask cropping.',
+            },
+          },
+        },
+      });
+      const ans = res.answers;
+      const noul = (k: string, fb = 0.5) => (ans?.[k]?.type === 'noul' ? ans[k].noul : fb);
+      const matchesIntentProb = noul('matches_user_intent');
+      const unwantedSpillProb = noul('has_unwanted_spill');
+      const missingPartProb = noul('missing_target_part');
+      const strategy = (
+        ans?.edit_strategy?.type === 'choice' ? ans.edit_strategy.choice : 'in_place_strict_guard'
+      ) as 'safe_in_place' | 'in_place_strict_guard' | 'full_scene_edit_guided';
+
+      const useFullSceneGuided =
+        strategy === 'full_scene_edit_guided' ||
+        matchesIntentProb < 0.45 ||
+        (unwantedSpillProb >= 0.72 && missingPartProb >= 0.55);
+
+      const notes: string[] = [];
+      if (unwantedSpillProb >= 0.55) {
+        notes.push(
+          `SELECTION AUDIT WARNING: The cyan highlight includes accidental spill pixels outside "${targetName}". Strictly preserve any spilled non-target elements (head/face, hands, skin, watch, shoes, concrete wall, floor, background) unchanged.`
+        );
+      }
+      if (missingPartProb >= 0.55) {
+        notes.push(
+          `SELECTION AUDIT WARNING: Part of "${targetName}" is missing from the rough mask. Use the full clean reference image to edit the COMPLETE physical "${targetName}" (never chop off the head, collar, sleeve, or shoe).`
+        );
+      }
+      if (matchesIntentProb < 0.45) {
+        notes.push(
+          `SELECTION MISMATCH: Do NOT blindly trust the raw mask shape; locate the exact real "${targetName}" / object requested in "${userPrompt}" using the full clean scene.`
+        );
+      }
+
+      return NextResponse.json({
+        selectionVerdict: {
+          matchesIntentProb,
+          unwantedSpillProb,
+          missingPartProb,
+          strategy: useFullSceneGuided ? 'full_scene_edit_guided' : strategy,
+          reasoningSummary: `Intent ${Math.round(matchesIntentProb * 100)}% · Spill ${Math.round(unwantedSpillProb * 100)}% · Missing ${Math.round(missingPartProb * 100)}% → ${useFullSceneGuided ? 'Full-scene guided edit' : 'Masked in-place edit'}`,
+          guardInstruction: notes.join(' '),
+        },
+      });
+    }
+
+    if (body.mode === 'mask_verify') {
+      const [origParsed, overlayParsed] = await Promise.all([
+        resolveImageForDecision(body.originalImageUrl ?? ''),
+        resolveImageForDecision(body.overlayImageUrl ?? ''),
+      ]);
+      if (!origParsed || !overlayParsed) {
+        return NextResponse.json(
+          { error: 'Valid original and overlay images are required for mask verification.' },
+          { status: 400 }
+        );
+      }
+      const targetName = (body.targetName ?? 'target object').trim().slice(0, 100);
+      const res = await decisionsAi.decisions.create({
+        model: 'gemini-decision-2',
+        input: [
+          {
+            type: 'text',
+            text: `Image 1 is the clean original image. Image 2 overlays the proposed segmentation mask for "${targetName}" in light translucent cyan with a 1px white boundary line (the 1px white line is just the border marker, NOT bleed). Inspect carefully for real coverage vs major spills.`,
+          },
+          { type: 'image', data: origParsed.base64, mime_type: origParsed.mimeType, resolution: 'medium' },
+          { type: 'image', data: overlayParsed.base64, mime_type: overlayParsed.mimeType, resolution: 'medium' },
+        ],
+        questions: {
+          covers_full_target: {
+            type: 'noul',
+            instructions: `Does the cyan mask cover EVERY visible pixel of "${targetName}" with zero missed sleeves, collars, cuffs, straps, bezel, lugs, crown, or edges?`,
+            criteria: {
+              true_description: '100% of the target object is covered edge-to-edge including sunlit/shaded areas and edges.',
+              false_description: 'Part of the target object is left unmasked/outside the white border.',
+            },
+          },
+          no_background_bleed: {
+            type: 'noul',
+            instructions: `Does the cyan mask stay strictly inside "${targetName}" without spilling onto background wall, concrete, floor, pedestal, sky, skin, face, hands, or other clothing?`,
+            criteria: {
+              true_description: 'Zero significant spill outside the object silhouette.',
+              false_description: 'Noticeable background wall, shadow, skin, or neighboring object is tinted cyan.',
+            },
+          },
+          clean_edges: {
+            type: 'noul',
+            instructions: 'Does the white contour hug the real object boundary smoothly and accurately (no jagged steps, offset shift, or holes)?',
+            criteria: {
+              true_description: 'Tight aligned boundary matching the actual silhouette.',
+              false_description: 'Shifted, misaligned, blocky, or broken boundary.',
+            },
+          },
+          missed_left: {
+            type: 'noul',
+            instructions: `Are pixels of "${targetName}" missed/left unmasked on the LEFT side of the object?`,
+            criteria: { true_description: 'Visible part missing on left.', false_description: 'Left edge fully covered.' },
+          },
+          missed_right: {
+            type: 'noul',
+            instructions: `Are pixels of "${targetName}" missed/left unmasked on the RIGHT side (e.g. outer sleeve or strap)?`,
+            criteria: { true_description: 'Visible part missing on right.', false_description: 'Right edge fully covered.' },
+          },
+          missed_top: {
+            type: 'noul',
+            instructions: `Are pixels of "${targetName}" missed/left unmasked at the TOP (e.g. collar, shoulder, crown, hair tips)?`,
+            criteria: { true_description: 'Visible part missing at top.', false_description: 'Top edge fully covered.' },
+          },
+          missed_bottom: {
+            type: 'noul',
+            instructions: `Are pixels of "${targetName}" missed/left unmasked at the BOTTOM (e.g. hem, cuff, lower bezel)?`,
+            criteria: { true_description: 'Visible part missing at bottom.', false_description: 'Bottom edge fully covered.' },
+          },
+          bleed_outside_top: {
+            type: 'noul',
+            instructions: `Does the cyan mask spill ABOVE "${targetName}" into background wall/sky/face?`,
+            criteria: { true_description: 'Mask spills upward onto non-target pixels.', false_description: 'No upward bleed.' },
+          },
+          bleed_outside_bottom: {
+            type: 'noul',
+            instructions: `Does the cyan mask spill BELOW "${targetName}" onto pants, pedestal, table, or shadow?`,
+            criteria: { true_description: 'Mask spills downward onto non-target pixels.', false_description: 'No downward bleed.' },
+          },
+          bleed_outside_sides: {
+            type: 'noul',
+            instructions: `Does the cyan mask spill LEFT or RIGHT past "${targetName}" into background wall, arms, or floor?`,
+            criteria: { true_description: 'Mask spills sideways onto non-target pixels.', false_description: 'No side bleed.' },
+          },
+          detected_issue: {
+            type: 'choice',
+            instructions: 'Pick the single biggest problem with this mask overlay.',
+            criteria: {
+              none: 'Mask accurately covers the entire object with clean edges and no bleed.',
+              missed_part: 'Significant part of the object (sleeve, collar, shoulder, strap, bezel) is unmasked.',
+              background_bleed: 'Cyan mask spills noticeably onto background, wall, shadow, or neighboring object.',
+              misaligned: 'Mask is shifted, stretched, or wrong scale compared to Image 1.',
+              wrong_object: 'Mask selected the wrong object entirely.',
+            },
+          },
+        },
+      });
+      const ans = res.answers;
+      const noul = (k: string, fb = 0.5) => (ans?.[k]?.type === 'noul' ? ans[k].noul : fb);
+      const coversProb = noul('covers_full_target');
+      const noBleedProb = noul('no_background_bleed');
+      const edgeProb = noul('clean_edges');
+      const issue = ans?.detected_issue?.type === 'choice' ? ans.detected_issue.choice : 'none';
+
+      const fixes: string[] = [];
+      if (noul('missed_top', 0) >= 0.55) fixes.push(`EXPAND upward to include the full TOP edge/collar/shoulder/crown of "${targetName}".`);
+      if (noul('missed_bottom', 0) >= 0.55) fixes.push(`EXPAND downward to include the full BOTTOM edge/hem/cuff of "${targetName}".`);
+      if (noul('missed_left', 0) >= 0.55) fixes.push(`EXPAND leftward to include the full LEFT outer edge/sleeve/strap of "${targetName}".`);
+      if (noul('missed_right', 0) >= 0.55) fixes.push(`EXPAND rightward to include the full RIGHT outer edge/sleeve/strap of "${targetName}".`);
+      if (noul('bleed_outside_top', 0) >= 0.55) fixes.push(`TRIM/REMOVE all spilled pixels ABOVE "${targetName}" (turn background/wall/face/sky above it pure #000000 black).`);
+      if (noul('bleed_outside_bottom', 0) >= 0.55) fixes.push(`TRIM/REMOVE all spilled pixels BELOW "${targetName}" (turn shadow/pedestal/table/pants below it pure #000000 black).`);
+      if (noul('bleed_outside_sides', 0) >= 0.55) fixes.push(`TRIM/REMOVE all spilled pixels LEFT/RIGHT outside "${targetName}" (pure #000000 black).`);
+      if (issue === 'misaligned') fixes.push('Keep EXACT 1:1 pixel registration with Image 1 — zero zoom, zero crop, zero shift.');
+      if (issue === 'wrong_object') fixes.push(`Mask ONLY "${targetName}", nothing else.`);
+
+      const score = Math.round((coversProb * 0.42 + noBleedProb * 0.38 + edgeProb * 0.2) * 100);
+      const passed =
+        coversProb >= 0.65 &&
+        noBleedProb >= 0.62 &&
+        edgeProb >= 0.55 &&
+        (issue === 'none' || (coversProb >= 0.72 && noBleedProb >= 0.68));
+
+      return NextResponse.json({
+        maskVerdict: {
+          passed,
+          score,
+          coversProb,
+          noBleedProb,
+          edgeProb,
+          issue,
+          fixes,
+          correctionNote: fixes.length > 0
+            ? fixes.join(' ')
+            : passed
+            ? 'Mask passed visual verification.'
+            : `Tighten mask boundaries around "${targetName}" (issue: ${issue}).`,
+        },
+      });
+    }
 
     if (body.mode === 'artifact_reverify') {
       const artParsed = await resolveImageForDecision(body.artifactImageUrl ?? '');

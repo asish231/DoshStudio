@@ -19,22 +19,22 @@ interface TrackpadOnboardingProps {
 
 const GESTURES = [
   {
-    icon: Move,
-    title: 'Two-finger scroll',
-    keys: 'Swipe',
-    desc: 'Pan smoothly in any direction across the canvas. Switch to Scroll to Zoom anytime in Settings.',
+    icon: ZoomIn,
+    title: 'Scroll or pinch to zoom',
+    keys: 'Scroll up/down or Pinch',
+    desc: 'Scroll up to zoom in, scroll down to shrink the canvas, or pinch on your trackpad anchored under the cursor (25% to 600%).',
   },
   {
-    icon: ZoomIn,
-    title: 'Pinch to zoom',
-    keys: 'Pinch or Cmd/Ctrl + Scroll',
-    desc: 'Zoom smoothly from 25% to 600% anchored directly under your cursor.',
+    icon: Move,
+    title: 'Left-click drag to move',
+    keys: 'Drag or Scrollbars',
+    desc: 'Hold left-click anywhere on the white or image canvas to drag and move it freely. Swipe sideways or use edge scrollbars when zoomed.',
   },
   {
     icon: Hand,
-    title: 'Grab and drag',
+    title: 'Pan anywhere while editing',
     keys: 'Space + Drag (or H)',
-    desc: 'Hold Space while dragging to reposition the canvas without touching layers.',
+    desc: 'Even with Brush or Lasso active, hold Space while dragging to reposition the canvas without marking the image.',
   },
   {
     icon: Maximize2,
@@ -46,13 +46,13 @@ const GESTURES = [
     icon: Scan,
     title: 'Exact hair & part masking',
     keys: 'Segments > Precision Mask',
-    desc: 'Use AI Matte (FAL) for razor-sharp anime spikes, Pixel-Flow for fast local ink-bridging, or SlimSAM on device.',
+    desc: 'Use SoM Oracle (superpixels + Decision 2), AI Matte, or Pixel-Flow for clean pixel-hugging cutouts.',
   },
   {
     icon: Keyboard,
     title: 'Quick tool keys',
     keys: '[ / ] · S · L · T · C · ?',
-    desc: 'Resize brushes with [ and ], pick SAM Point (S), Lasso (L), Text (T), Crop (C), or reopen this guide with ?.',
+    desc: 'Resize brushes with [ and ], pick SoM Point (S), Lasso (L), Text (T), Crop (C), or reopen this guide with ?.',
   },
 ];
 

@@ -2,7 +2,7 @@
  * Dodo studio — Copyright (c) 2026 Asish Kumar Sharma. All rights reserved.
  */
 import { NextResponse } from 'next/server';
-import { isFaiKeyConfigured, isFalKeyConfigured } from '@/lib/gemini';
+import { getImageProviderAvailability } from '@/lib/server-image';
 import { getProviderAvailability } from '@/lib/server-llm';
 
 export const runtime = 'nodejs';
@@ -13,14 +13,6 @@ export const runtime = 'nodejs';
 export async function GET() {
   return NextResponse.json({
     providers: getProviderAvailability(),
-    imageGen: {
-      fal: isFalKeyConfigured(),
-      fai: isFaiKeyConfigured(),
-      activeBackend: isFalKeyConfigured()
-        ? 'fal-ai'
-        : isFaiKeyConfigured()
-        ? 'fai-gensdk'
-        : 'none',
-    },
+    imageGen: getImageProviderAvailability(),
   });
 }

@@ -19,7 +19,7 @@ const TOOL_GROUPS: Array<Array<{ id: StudioTool; label: string; shortcut: string
     { id: 'marquee-ellipse', label: 'Ellipse Marquee', shortcut: 'L' },
     { id: 'lasso', label: 'Freehand Lasso', shortcut: 'F' },
     { id: 'magic-wand', label: 'Magic Wand', shortcut: 'W' },
-    { id: 'sam-point', label: 'SAM Point Select', shortcut: 'S' },
+    { id: 'sam-point', label: 'SoM Point Select', shortcut: 'S' },
   ],
   [
     { id: 'brush', label: 'Brush', shortcut: 'B' },

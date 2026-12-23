@@ -3,7 +3,7 @@
  *
  * Compact Bottom-Left Canvas Settings & Zoom Bar:
  * Hosts live zoom controls (`-`, `%`, `+`, `Fit`), trackpad scroll mode
- * (`Pan` / `Zoom`), masking engine choice (`AI Matte (FAL)` / `Pixel-Flow` / `SlimSAM`),
+ * (`Pan` / `Zoom`), masking engine choice (`AI Matte` / `Pixel-Flow` / `SoM`),
  * overlay mode (`Both` / `Mask` / `Outline`), label visibility, and Trackpad Guide trigger.
  */
 'use client';
@@ -28,6 +28,8 @@ interface StudioSettingsBarProps {
   onChangeMaskDisplayMode: (m: MaskDisplayMode) => void;
   showLabels: boolean;
   onToggleShowLabels: () => void;
+  uiScale: number;
+  onChangeUiScale: (nextScale: number) => void;
   onOpenTrackpadGuide: () => void;
 }
 
@@ -43,6 +45,8 @@ export default function StudioSettingsBar({
   onChangeMaskDisplayMode,
   showLabels,
   onToggleShowLabels,
+  uiScale,
+  onChangeUiScale,
   onOpenTrackpadGuide,
 }: StudioSettingsBarProps) {
   const [open, setOpen] = useState(false);
@@ -118,11 +122,28 @@ export default function StudioSettingsBar({
           className="absolute bottom-10 left-0 w-64 space-y-3 rounded-2xl border border-[#E5E5E7] bg-white p-3.5 shadow-xl"
         >
           <div>
+            <div className="flex items-center justify-between text-[10.5px] font-semibold uppercase tracking-wide text-[#5F6368]">
+              <span>Canvas Zoom</span>
+              <span className="font-mono text-[#111111]">{pct}%</span>
+            </div>
+            <input
+              type="range"
+              aria-label="Canvas zoom slider"
+              min={25}
+              max={600}
+              step={5}
+              value={pct}
+              onChange={(e) => onZoomChange(Number((Number(e.target.value) / 100).toFixed(2)))}
+              className="studio-slider mt-1.5 w-full"
+            />
+          </div>
+
+          <div>
             <div className="text-[10.5px] font-semibold uppercase tracking-wide text-[#5F6368]">
               Trackpad Scroll
             </div>
             <div className="mt-1.5 grid grid-cols-2 gap-1 rounded-lg bg-[#F2F2F4] p-0.5 text-[11px]">
-              {(['pan', 'zoom'] as const).map((mode) => (
+              {(['zoom', 'pan'] as const).map((mode) => (
                 <button
                   key={mode}
                   type="button"
@@ -147,9 +168,9 @@ export default function StudioSettingsBar({
             <div className="mt-1.5 grid grid-cols-3 gap-1 rounded-lg bg-[#F2F2F4] p-0.5 text-[10.5px]">
               {(
                 [
-                  ['fal-matte', 'AI Matte'],
+                  ['fal-matte', 'AI Loop'],
                   ['pixel-flow', 'Pixel-Flow'],
-                  ['slimsam', 'SlimSAM'],
+                  ['decision-som', 'SoM'],
                 ] as const
               ).map(([id, label]) => (
                 <button
@@ -193,6 +214,31 @@ export default function StudioSettingsBar({
                   }`}
                 >
                   {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between text-[10.5px] font-semibold uppercase tracking-wide text-[#5F6368]">
+              <span>UI & Font Size</span>
+              <span className="font-mono text-[#111111]">{Math.round(uiScale * 100)}%</span>
+            </div>
+            <div className="mt-1.5 grid grid-cols-5 gap-1 rounded-lg bg-[#F2F2F4] p-0.5 text-[10.5px]">
+              {[0.9, 1, 1.1, 1.2, 1.3].map((sc) => (
+                <button
+                  key={sc}
+                  type="button"
+                  data-testid={`ui-scale-${Math.round(sc * 100)}`}
+                  onClick={() => onChangeUiScale(sc)}
+                  aria-pressed={Math.abs(uiScale - sc) < 0.01}
+                  className={`h-6 rounded-md font-mono font-medium transition-colors ${
+                    Math.abs(uiScale - sc) < 0.01
+                      ? 'bg-white text-[#111111] shadow-xs'
+                      : 'text-[#5F6368] hover:text-[#111111]'
+                  }`}
+                >
+                  {Math.round(sc * 100)}
                 </button>
               ))}
             </div>

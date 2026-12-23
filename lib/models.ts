@@ -4,22 +4,26 @@ export type TextToImageModelId =
   | 'fal-ai/flux/schnell'
   | 'fal-ai/flux/dev'
   | 'google/nano-banana-2.1'
-  | 'openai/gpt-image-2';
+  | 'openai/gpt-image-2'
+  | 'codex/image-gen'
+  | 'agy/nano-banana';
 
 export type ImageEditModelId =
   | 'google/nano-banana-2.1/edit'
-  | 'openai/gpt-image-2/edit';
+  | 'openai/gpt-image-2/edit'
+  | 'codex/image-gen'
+  | 'agy/nano-banana';
 
 export type StudioModelId = TextToImageModelId | ImageEditModelId;
 
-export type ModelIconKey = 'banana' | 'sparkles' | 'zap' | 'aperture';
+export type ModelIconKey = 'banana' | 'sparkles' | 'zap' | 'aperture' | 'codex' | 'agy';
 
 export interface StudioModelSpec<T extends StudioModelId = StudioModelId> {
   id: T;
   label: string;
   shortName: string;
   iconKey: ModelIconKey;
-  provider: 'fal-ai' | 'google' | 'openai';
+  provider: 'fal-ai' | 'google' | 'openai' | 'codex' | 'agy';
   mode: 'text_to_image' | 'image_edit';
   description: string;
 }
@@ -61,6 +65,24 @@ export const TEXT_TO_IMAGE_MODELS: ReadonlyArray<StudioModelSpec<TextToImageMode
     mode: 'text_to_image',
     description: 'High-detail balanced generation',
   },
+  {
+    id: 'codex/image-gen',
+    label: 'Codex CLI Image',
+    shortName: 'Codex Image',
+    iconKey: 'codex',
+    provider: 'codex',
+    mode: 'text_to_image',
+    description: 'Local Codex CLI native image gen',
+  },
+  {
+    id: 'agy/nano-banana',
+    label: 'AGY CLI Image',
+    shortName: 'AGY Image',
+    iconKey: 'agy',
+    provider: 'agy',
+    mode: 'text_to_image',
+    description: 'Local AGY CLI (Nano Banana)',
+  },
 ];
 
 export const IMAGE_EDIT_MODELS: ReadonlyArray<StudioModelSpec<ImageEditModelId>> = [
@@ -81,6 +103,24 @@ export const IMAGE_EDIT_MODELS: ReadonlyArray<StudioModelSpec<ImageEditModelId>>
     provider: 'openai',
     mode: 'image_edit',
     description: 'Instruction-driven localized edits',
+  },
+  {
+    id: 'codex/image-gen',
+    label: 'Codex CLI Image Edit',
+    shortName: 'Codex Image',
+    iconKey: 'codex',
+    provider: 'codex',
+    mode: 'image_edit',
+    description: 'Local Codex CLI edit with refs',
+  },
+  {
+    id: 'agy/nano-banana',
+    label: 'AGY CLI Image Edit',
+    shortName: 'AGY Image',
+    iconKey: 'agy',
+    provider: 'agy',
+    mode: 'image_edit',
+    description: 'Local AGY CLI (Nano Banana) edit',
   },
 ];
 

@@ -560,3 +560,88 @@ export function trackPixelsAcrossInkLines(params: {
     maskDataUrl: params.emitDataUrl !== false ? buildBinaryMaskDataUrl(cleaned, w, h) : undefined,
   };
 }
+
+/**
+ * Computes an inverse background mask (`1` wherever NO foreground mask pixel is `1`).
+ * Eliminates noisy `ground` / `ground 2` / `background 2` fragments.
+ */
+export function buildInverseBackgroundBinary(
+  foregroundMasks: Uint8Array[],
+  width: number,
+  height: number
+): Uint8Array {
+  const n = width * height;
+  const bg = new Uint8Array(n);
+  bg.fill(1);
+  for (const fg of foregroundMasks) {
+    const len = Math.min(n, fg.length);
+    for (let i = 0; i < len; i++) {
+      if (fg[i]) bg[i] = 0;
+    }
+  }
+  return bg;
+}
+
+/**
+ * Renders a cyan translucent mask overlay + crisp white border directly over
+ * the original image so `gemini-decision-2` (`mode: 'mask_verify'`) can audit
+ * missed sleeves/collars/edges and background bleed pixel-by-pixel.
+ */
+export function renderMaskOverlayPreviewDataUrl(
+  sourceDrawable: CanvasImageSource,
+  binary: Uint8Array,
+  maskW: number,
+  maskH: number,
+  maxDim = 896
+): string {
+  if (typeof document === 'undefined') return '';
+  const aspect = maskW / Math.max(1, maskH);
+  const outW = aspect >= 1 ? maxDim : Math.max(160, Math.round(maxDim * aspect));
+  const outH = aspect >= 1 ? Math.max(160, Math.round(maxDim / aspect)) : maxDim;
+
+  const cvs = document.createElement('canvas');
+  cvs.width = outW;
+  cvs.height = outH;
+  const ctx = cvs.getContext('2d');
+  if (!ctx) return '';
+
+  ctx.drawImage(sourceDrawable, 0, 0, outW, outH);
+
+  const ovCvs = document.createElement('canvas');
+  ovCvs.width = maskW;
+  ovCvs.height = maskH;
+  const ovCtx = ovCvs.getContext('2d');
+  if (ovCtx) {
+    const img = ovCtx.createImageData(maskW, maskH);
+    for (let y = 0; y < maskH; y++) {
+      for (let x = 0; x < maskW; x++) {
+        const p = y * maskW + x;
+        if (!binary[p]) continue;
+        const isEdge =
+          x === 0 ||
+          x + 1 === maskW ||
+          y === 0 ||
+          y + 1 === maskH ||
+          !binary[p - 1] ||
+          !binary[p + 1] ||
+          !binary[p - maskW] ||
+          !binary[p + maskW];
+        const o = p * 4;
+        if (isEdge) {
+          img.data[o] = 255;
+          img.data[o + 1] = 255;
+          img.data[o + 2] = 255;
+          img.data[o + 3] = 220;
+        } else {
+          img.data[o] = 6;
+          img.data[o + 1] = 182;
+          img.data[o + 2] = 212;
+          img.data[o + 3] = 95;
+        }
+      }
+    }
+    ovCtx.putImageData(img, 0, 0);
+    ctx.drawImage(ovCvs, 0, 0, outW, outH);
+  }
+  return cvs.toDataURL('image/jpeg', 0.86);
+}

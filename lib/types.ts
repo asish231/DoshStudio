@@ -55,9 +55,9 @@ export type StudioTool =
   | 'pan'
   | 'zoom';
 
-export type RightPanelTab = 'chat' | 'world' | 'segments' | 'layers' | 'adjust' | 'agent';
+export type RightPanelTab = 'chat' | 'segments' | 'layers' | 'adjust' | 'agent';
 
-export type SegmentEngineMode = 'fal-matte' | 'pixel-flow' | 'slimsam';
+export type SegmentEngineMode = 'fal-matte' | 'pixel-flow' | 'decision-som';
 export type MaskDisplayMode = 'both' | 'mask' | 'outline';
 export type ScrollBehaviorMode = 'pan' | 'zoom';
 
@@ -81,7 +81,7 @@ export interface StudioSegment {
   polygon?: NormalizedPoint[];
   maskDataUrl?: string;
   contourStyle?: 'smooth' | 'sharp';
-  maskEngine?: 'fal-matte' | 'slimsam' | 'pixel-flow' | 'llm';
+  maskEngine?: 'fal-matte' | 'decision-som' | 'pixel-flow' | 'llm';
   parentId?: string;
   isGroup?: boolean;
   childrenIds?: string[];
@@ -335,7 +335,7 @@ export interface SearchSourceItem {
 }
 
 export interface MultiAgentTraceItem {
-  agent: 'Router' | 'Skill Router' | 'Researcher' | 'Planner' | 'Editor' | 'QA Critic' | 'Self-Heal';
+  agent: 'Router' | 'Skill Router' | 'Researcher' | 'Planner' | 'Editor' | 'QA Critic' | 'Self-Heal' | 'World Model';
   status: 'running' | 'done' | 'stopped' | 'error';
   summary: string;
 }
@@ -392,6 +392,19 @@ export interface ChatArtifactItem {
   };
 }
 
+export interface ChatGeneratedVersion {
+  pass: number;
+  imageUrl: string;
+  model: string;
+  prompt: string;
+  score?: number;
+  issue?: string;
+  reason?: string;
+  userFeedback?: 'liked' | 'disliked';
+  userNote?: string;
+  timestamp: number;
+}
+
 export interface StudioChatMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -405,6 +418,7 @@ export interface StudioChatMessage {
   maxRounds?: number;
   activeStepLabel?: string;
   generatedImageUrl?: string;
+  generatedVersions?: ChatGeneratedVersion[];
   imageGenModel?: string;
   imageGenPrompt?: string;
   artifactItems?: ChatArtifactItem[];
@@ -426,6 +440,7 @@ export interface StudioChatMessage {
   };
   agentTrace?: MultiAgentTraceItem[];
   review?: ChatMessageReviewCard;
+  worldModel?: WorldModelState;
   llmProvider?: 'codex' | 'asi-ultra' | 'gemini';
   llmModel?: string;
   llmFallbackUsed?: boolean;

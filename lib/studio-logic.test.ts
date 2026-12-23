@@ -154,16 +154,28 @@ test('MCP tool registry covers 70+ callable tools with priority tiers', () => {
 test('model catalog validates exact text-to-image and image-edit IDs and clean display names', () => {
   assert.deepEqual(
     TEXT_TO_IMAGE_MODELS.map((m) => m.id).sort(),
-    ['fal-ai/flux/dev', 'fal-ai/flux/schnell', 'google/nano-banana-2.1', 'openai/gpt-image-2']
+    [
+      'agy/nano-banana',
+      'codex/image-gen',
+      'fal-ai/flux/dev',
+      'fal-ai/flux/schnell',
+      'google/nano-banana-2.1',
+      'openai/gpt-image-2',
+    ]
   );
   assert.deepEqual(
     IMAGE_EDIT_MODELS.map((m) => m.id).sort(),
-    ['google/nano-banana-2.1/edit', 'openai/gpt-image-2/edit']
+    [
+      'agy/nano-banana',
+      'codex/image-gen',
+      'google/nano-banana-2.1/edit',
+      'openai/gpt-image-2/edit',
+    ]
   );
 
   for (const m of [...TEXT_TO_IMAGE_MODELS, ...IMAGE_EDIT_MODELS]) {
     assert.ok(!m.shortName.includes('/'), `Expected shortName without provider prefix: ${m.shortName}`);
-    assert.ok(['banana', 'sparkles', 'zap', 'aperture'].includes(m.iconKey));
+    assert.ok(['banana', 'sparkles', 'zap', 'aperture', 'codex', 'agy'].includes(m.iconKey));
   }
   assert.equal(getModelSpec('google/nano-banana-2.1')?.shortName, 'Nano Banana 2.1');
   assert.equal(getModelSpec('google/nano-banana-2.1')?.iconKey, 'banana');
@@ -896,10 +908,16 @@ test('refineSegmentPolygonFromPixels expands across matching spiky hair pixels a
 });
 
 import { traceMaskOuterContour } from './pixel-plotter';
-import { isBrowserSamLoaded } from './sam-browser';
+import {
+  buildSegmentsFromTaxonomy,
+  buildSnappedTargetMaskFromProbabilities,
+  computeSlicSuperpixels,
+  refineBinaryMaskWithGrabCut,
+  smoothContourStaircases,
+} from './som-segment';
 import { WORLD_MODEL_PLAN_SCHEMA, extractJsonBlock } from './server-llm';
 
-test('traceMaskOuterContour traces closed normalized contour around binary mask and reports unloaded SAM safely', () => {
+test('traceMaskOuterContour traces closed normalized contour around binary mask', () => {
   const w = 32;
   const h = 32;
   const mask = new Uint8Array(w * h);
@@ -918,7 +936,157 @@ test('traceMaskOuterContour traces closed normalized contour around binary mask 
   assert.ok(maxX >= 0.6 && maxX <= 0.75, `Unexpected maxX=${maxX}`);
   assert.ok(minY >= 0.2 && minY <= 0.35, `Unexpected minY=${minY}`);
   assert.ok(maxY >= 0.68 && maxY <= 0.82, `Unexpected maxY=${maxY}`);
-  assert.equal(isBrowserSamLoaded(), false);
+});
+
+test('SoM superpixels, trimap snapping, and taxonomy merging segment contrasting regions cleanly', () => {
+  const w = 64;
+  const h = 64;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const o = (y * w + x) * 4;
+      const inCenter = x >= 20 && x < 44 && y >= 18 && y < 46;
+      rgba[o] = inCenter ? 215 : 25;
+      rgba[o + 1] = inCenter ? 45 : 40;
+      rgba[o + 2] = inCenter ? 60 : 75;
+      rgba[o + 3] = 255;
+    }
+  }
+  const sp = computeSlicSuperpixels(rgba, w, h, 16, 16);
+  assert.ok(sp.regions.length >= 4 && sp.regions.length <= 40, `Got ${sp.regions.length} regions`);
+  const probs: Record<string, number> = {};
+  const choices: Record<string, string> = {};
+  for (const r of sp.regions) {
+    const isRed = r.dominantColor.startsWith('#d') || r.dominantColor.startsWith('#c') || r.dominantColor.startsWith('#e');
+    probs[String(r.id)] = isRed ? 0.92 : 0.08;
+    choices[String(r.id)] = isRed ? 'product' : 'wall_backdrop';
+  }
+  const snapped = buildSnappedTargetMaskFromProbabilities({ superpixels: sp, probabilities: probs });
+  assert.ok(snapped.fgCount > 300, `Expected substantial FG mask, got ${snapped.fgCount}`);
+  assert.ok(snapped.polygon.length >= 4, 'Expected sharp contour polygon');
+
+  const segs = buildSegmentsFromTaxonomy({ superpixels: sp, choices });
+  assert.ok(segs.length >= 2, `Expected >=2 merged taxonomy segments, got ${segs.length}`);
+  assert.equal(segs[0].category, 'subject', 'Foreground segment must sort ahead of background');
+  assert.equal(segs[segs.length - 1].category, 'background');
+  assert.equal(segs[0].maskEngine, 'decision-som');
+});
+
+test('GrabCut border-band refinement recovers sunlit matching pixels and preserves sharp corners', () => {
+  const w = 48;
+  const h = 48;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  const coarse = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const o = (y * w + x) * 4;
+      const isJacket = x >= 12 && x < 36 && y >= 12 && y < 36;
+      const isSunlitShoulder = isJacket && y < 17 && x >= 24;
+      if (isSunlitShoulder) {
+        // Same olive hue, brighter luminance (simulating sunlit shoulder)
+        rgba[o] = 108;
+        rgba[o + 1] = 118;
+        rgba[o + 2] = 88;
+      } else if (isJacket) {
+        rgba[o] = 74;
+        rgba[o + 1] = 84;
+        rgba[o + 2] = 60;
+      } else {
+        // Neutral concrete wall
+        rgba[o] = 162;
+        rgba[o + 1] = 158;
+        rgba[o + 2] = 150;
+      }
+      rgba[o + 3] = 255;
+      // Intentionally drop the sunlit shoulder from the coarse mask
+      if (isJacket && !isSunlitShoulder) coarse[y * w + x] = 1;
+    }
+  }
+  const refined = refineBinaryMaskWithGrabCut({
+    binary: coarse,
+    rgba,
+    width: w,
+    height: h,
+    borderRadius: 6,
+    iterations: 3,
+  });
+  let recoveredShoulder = 0;
+  for (let y = 12; y < 17; y++) {
+    for (let x = 24; x < 36; x++) {
+      if (refined[y * w + x] === 1) recoveredShoulder += 1;
+    }
+  }
+  assert.ok(recoveredShoulder >= 40, `Expected sunlit shoulder recovery >=40px, got ${recoveredShoulder}`);
+
+  // Sharp 90-degree corner must stay anchored while gentle diagonal staircase points smooth slightly
+  const square = [
+    { x: 0.2, y: 0.2 },
+    { x: 0.5, y: 0.2 },
+    { x: 0.8, y: 0.2 },
+    { x: 0.8, y: 0.5 },
+    { x: 0.8, y: 0.8 },
+    { x: 0.2, y: 0.8 },
+  ];
+  const smoothed = smoothContourStaircases(square, 1);
+  assert.equal(smoothed[0].x, 0.2);
+  assert.equal(smoothed[0].y, 0.2);
+  assert.equal(smoothed[2].x, 0.8);
+  assert.equal(smoothed[2].y, 0.2);
+});
+
+test('buildInverseBackgroundBinary computes whole image minus union of foreground masks', () => {
+  const fg1 = new Uint8Array([1, 1, 0, 0, 0, 0, 0, 0, 0]);
+  const fg2 = new Uint8Array([0, 0, 0, 0, 1, 0, 0, 0, 1]);
+  const bg = buildInverseBackgroundBinary([fg1, fg2], 3, 3);
+  assert.deepEqual(Array.from(bg), [0, 0, 1, 1, 0, 1, 1, 1, 0]);
+});
+
+test('buildHierarchyAwareSegmentEditPrompt anchors segment edits to full-scene hierarchy and prevents bleed', () => {
+  const segs = [
+    { id: 'grp_person', name: 'person', category: 'subject', isGroup: true },
+    { id: 's_face', name: 'face', category: 'body', parentId: 'grp_person', protected: true, locked: true },
+    { id: 's_jacket', name: 'upper clothing', category: 'clothing', parentId: 'grp_person' },
+    { id: 's_pants', name: 'lower clothing', category: 'clothing', parentId: 'grp_person' },
+    { id: 's_bg', name: 'background', category: 'background' },
+  ];
+  const ctx = buildHierarchyAwareSegmentEditPrompt({
+    userPrompt: 'Make it white',
+    targetSegment: segs[3],
+    allSegments: segs,
+  });
+  assert.equal(ctx.parentName, 'person');
+  assert.ok(ctx.enrichedPrompt.includes('full-scene reference image'));
+  assert.ok(ctx.enrichedPrompt.includes('part of "person"'));
+  assert.ok(ctx.excludedNames.includes('upper clothing'));
+  assert.ok(ctx.excludedNames.includes('background'));
+  assert.ok(ctx.protectedNames.includes('face'));
+  assert.ok(ctx.enrichedPrompt.includes('DO NOT recolor or alter those surrounding pixels'));
+  assert.ok(ctx.contractRules.some((r) => /background|cement/i.test(r)));
+
+  const bgCtx = buildHierarchyAwareSegmentEditPrompt({
+    userPrompt: 'Make it white',
+    targetSegment: segs[4],
+    allSegments: segs,
+  });
+  assert.ok(bgCtx.enrichedPrompt.includes('Keep the ENTIRE foreground subject'));
+});
+
+test('buildGoalAnchoredRetryPrompt preserves full attemptHistory and previous image anchor', () => {
+  const retry = buildGoalAnchoredRetryPrompt({
+    goalPrompt: 'Anime portrait of Bulma smiling',
+    review: null,
+    attemptHistory: [
+      { pass: 1, model: 'codex/image-gen', score: 78, issue: 'minor_lighting', reason: 'Flat light' },
+      { pass: 2, model: 'codex/image-gen', score: 65, issue: 'identity_drift', reason: 'Changed face', userNote: 'Keep Pass 1 Bulma face' },
+    ],
+    hasPreviousImageAnchor: true,
+    userFeedbackNote: 'Fix hair highlight only, keep exact Pass 1 face',
+  });
+  assert.ok(retry.includes('PREVIOUS IMAGE ANCHOR'));
+  assert.ok(retry.includes('Pass 1 (codex/image-gen)'));
+  assert.ok(retry.includes('Pass 2 (codex/image-gen)'));
+  assert.ok(retry.includes('Keep Pass 1 Bulma face'));
+  assert.ok(retry.includes('Fix hair highlight only, keep exact Pass 1 face'));
 });
 
 test('WORLD_MODEL_PLAN_SCHEMA enforces strict JSON schema for entities and camera shots', () => {
@@ -957,6 +1125,7 @@ test('extractJsonBlock handles closed fences, unclosed fences, and prose wrapper
 
 import {
   allowsExplicitDuplicates,
+  buildHierarchyAwareSegmentEditPrompt,
   buildSingletonExclusionInstruction,
   combineArtifactReverifyVerdict,
 } from './decision-harness';
@@ -1022,7 +1191,11 @@ test('singleton entity contract blocks Fighter A/B cloned in audience and allows
   assert.equal(artPass.score, 83);
 });
 
-import { extractMaskFromBinaryMatte, trackPixelsAcrossInkLines } from './pixel-matte';
+import {
+  buildInverseBackgroundBinary,
+  extractMaskFromBinaryMatte,
+  trackPixelsAcrossInkLines,
+} from './pixel-matte';
 
 test('pixel-matte preserves sharp anime spikes, removes specks, bridges ink lines, and emits L-path SVG', () => {
   const w = 64;
@@ -1087,6 +1260,57 @@ test('pixel-matte preserves sharp anime spikes, removes specks, bridges ink line
   });
   assert.ok(tracked.bbox.x + tracked.bbox.w >= 0.7, `Expected bridge across ink line into right tuft, got right=${tracked.bbox.x + tracked.bbox.w}`);
   assert.ok(tracked.bbox.y + tracked.bbox.h <= 0.64, `Expected skin excluded, got bottom=${tracked.bbox.y + tracked.bbox.h}`);
+});
+
+import {
+  buildAgyImageArgs,
+  buildCodexImageArgs,
+  extractAgyImageResult,
+  extractCodexImageResult,
+  isPathInsideRoots,
+  resolveImageProviderOrder,
+} from './server-image';
+
+test('server-image builds safe Codex/AGY CLI args, parses output paths, checks path roots, and orders fallbacks', () => {
+  const codexArgs = buildCodexImageArgs({
+    workDir: '/tmp/dodo-test',
+    inputFiles: ['/tmp/dodo-test/source.png'],
+    prompt: 'Make it studio white',
+  });
+  const dashDashIdx = codexArgs.indexOf('--');
+  assert.ok(dashDashIdx > codexArgs.indexOf('-i'));
+  assert.equal(codexArgs[dashDashIdx + 1], 'Make it studio white');
+
+  const agyArgs = buildAgyImageArgs({
+    workDir: '/tmp/dodo-test',
+    timeoutSec: 120,
+    prompt: 'Generate icon',
+  });
+  assert.equal(agyArgs[agyArgs.length - 1], '-p=Generate icon');
+  assert.ok(agyArgs.includes('--output-format') && agyArgs.includes('stream-json'));
+
+  const cx = extractCodexImageResult(
+    '{"type":"thread.started","thread_id":"thr_abc12345"}\n{"type":"item.completed","item":{"type":"agent_message","text":"/tmp/dodo-test/output.png"}}'
+  );
+  assert.equal(cx.threadId, 'thr_abc12345');
+  assert.deepEqual(cx.candidatePaths, ['/tmp/dodo-test/output.png']);
+
+  const ag = extractAgyImageResult(
+    '{"event":"result","result":{"conversation_id":"conv_12345678","status":"SUCCESS","response":"Done\\n/tmp/dodo-test/out.png"}}'
+  );
+  assert.equal(ag.conversationId, 'conv_12345678');
+  assert.deepEqual(ag.candidatePaths, ['/tmp/dodo-test/out.png']);
+
+  assert.equal(isPathInsideRoots('/tmp/dodo-test/out.png', ['/tmp/dodo-test']), true);
+  assert.equal(isPathInsideRoots('/etc/passwd', ['/tmp/dodo-test']), false);
+
+  const codexOrder = resolveImageProviderOrder('codex/image-gen');
+  assert.equal(codexOrder[0].provider, 'codex-cli');
+  assert.equal(codexOrder[1].provider, 'agy-cli');
+
+  const agyOrder = resolveImageProviderOrder('agy/nano-banana');
+  assert.equal(agyOrder[0].provider, 'agy-cli');
+  assert.equal(agyOrder[1].provider, 'codex-cli');
 });
 
 

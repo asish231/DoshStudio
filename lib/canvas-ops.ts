@@ -713,6 +713,7 @@ export interface SegmentCropContext {
   fullWidth: number;
   fullHeight: number;
   polygon: NormalizedPoint[];
+  maskDataUrl?: string;
 }
 
 /**
@@ -742,7 +743,17 @@ export async function cropSegmentRegionForEdit(
   cvs.height = ph;
   const ctx = cvs.getContext('2d');
   if (!ctx) {
-    return { cropDataUrl: imageDataUrl, px, py, pw, ph, fullWidth, fullHeight, polygon };
+    return {
+      cropDataUrl: imageDataUrl,
+      px,
+      py,
+      pw,
+      ph,
+      fullWidth,
+      fullHeight,
+      polygon,
+      maskDataUrl: segment.maskDataUrl,
+    };
   }
   ctx.drawImage(img, px, py, pw, ph, 0, 0, pw, ph);
   return {
@@ -754,6 +765,7 @@ export async function cropSegmentRegionForEdit(
     fullWidth,
     fullHeight,
     polygon,
+    maskDataUrl: segment.maskDataUrl,
   };
 }
 
@@ -787,10 +799,17 @@ export async function compositeEditedCropWithMask(
   const mctx = mask.getContext('2d');
   if (!mctx) return baseImageUrl;
   mctx.fillStyle = '#000000';
-  if (featherPx > 0) mctx.filter = `blur(${featherPx}px)`;
-  traceSmoothPolygonPath(mctx, ctxInfo.polygon, fullW, fullH);
-  mctx.fill();
-  mctx.filter = 'none';
+  if (ctxInfo.maskDataUrl) {
+    const matteImg = await loadImageElement(ctxInfo.maskDataUrl);
+    if (featherPx > 0) mctx.filter = `blur(${Math.min(2, featherPx * 0.5)}px)`;
+    mctx.drawImage(matteImg, 0, 0, fullW, fullH);
+    mctx.filter = 'none';
+  } else {
+    if (featherPx > 0) mctx.filter = `blur(${featherPx}px)`;
+    traceSmoothPolygonPath(mctx, ctxInfo.polygon, fullW, fullH);
+    mctx.fill();
+    mctx.filter = 'none';
+  }
 
   pctx.globalCompositeOperation = 'destination-in';
   pctx.drawImage(mask, 0, 0);

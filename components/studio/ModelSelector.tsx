@@ -62,10 +62,14 @@ export default function ModelSelector({
 
   const backendLabel = imageGenAvailability
     ? imageGenAvailability.activeBackend === 'fal-ai'
-      ? 'fal.ai ready'
+      ? `fal.ai ready${imageGenAvailability.codex ? ' + Codex CLI' : ''}`
       : imageGenAvailability.activeBackend === 'fai-gensdk'
-      ? 'FAI SDK ready'
-      : 'No key set'
+      ? `FAI SDK ready${imageGenAvailability.codex ? ' + Codex CLI' : ''}`
+      : imageGenAvailability.activeBackend === 'codex-cli'
+      ? `Codex CLI ready${imageGenAvailability.agy ? ' + AGY CLI' : ''}`
+      : imageGenAvailability.activeBackend === 'agy-cli'
+      ? 'AGY CLI ready'
+      : 'No provider ready'
     : null;
 
   return (

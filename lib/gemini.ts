@@ -35,7 +35,10 @@ export function isFaiKeyConfigured(): boolean {
   return key.length > 6;
 }
 
+export function getFalKey(): string {
+  return (process.env.FAL_KEY ?? process.env.FAL_API_KEY ?? '').trim();
+}
+
 export function isFalKeyConfigured(): boolean {
-  const key = process.env.FAL_KEY ?? '';
-  return key.length > 6;
+  return getFalKey().length > 6;
 }

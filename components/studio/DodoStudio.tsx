@@ -14,7 +14,6 @@ import AdjustPanel from './AdjustPanel';
 import AgentVerifyPanel from './AgentVerifyPanel';
 import ExportModal from './ExportModal';
 import ToolOptionsPanel, { type TextIdeaOption } from './ToolOptionsPanel';
-import WorldModelPanel from './WorldModelPanel';
 import StudioSettingsBar from './StudioSettingsBar';
 import TrackpadOnboarding, { TRACKPAD_GUIDE_STORAGE_KEY } from './TrackpadOnboarding';
 import { ClayTabGlyph } from './ClayIcon';
@@ -50,7 +49,13 @@ import {
   restoreSegmentPatch,
 } from '@/lib/canvas-ops';
 import { BUILTIN_MAGAZINE_LOOKS, INITIAL_PROJECTS, LEGACY_SAMPLE_IDS } from '@/lib/presets';
-import { deleteProjectLocal, loadAllProjectsLocal, saveProjectLocal } from '@/lib/storage';
+import {
+  deleteProjectLocal,
+  loadAllChatSessionsIdb,
+  loadAllProjectsLocal,
+  saveChatSessionsIdb,
+  saveProjectLocal,
+} from '@/lib/storage';
 import { analyzeImagePixels, evaluateEditVerification } from '@/lib/verification';
 import {
   consumeStudioChatStream,
@@ -61,6 +66,7 @@ import {
 import {
   allowsExplicitDuplicates,
   buildGoalAnchoredRetryPrompt,
+  buildHierarchyAwareSegmentEditPrompt,
   buildSingletonExclusionInstruction,
   detectCompoundEditClauses,
   extractSceneRequirements,
@@ -68,18 +74,30 @@ import {
   isShortConfirmationReply,
   pickFallbackModel,
   type ArtifactReverifyResult,
+  type RetryAttemptMemory,
   type ReviewDecisionResult,
   type RouteDecisionResult,
 } from '@/lib/decision-harness';
 import { refineSegmentsWithPixelPlotter } from '@/lib/pixel-plotter';
 import {
+  buildBinaryMaskDataUrl,
+  buildInverseBackgroundBinary,
+  cleanBinaryMask,
+  computeMaskBounds,
   extractMaskFromBinaryMatte,
+  renderMaskOverlayPreviewDataUrl,
+  traceSharpMaskContour,
   trackPixelsAcrossInkLines,
 } from '@/lib/pixel-matte';
 import {
-  refineAllSegmentsWithBrowserSam,
-  segmentWithBrowserSamPrompt,
-} from '@/lib/sam-browser';
+  buildSegmentsFromTaxonomy,
+  buildSnappedTargetMaskFromProbabilities,
+  computeSlicSuperpixels,
+  extractRegionRgba,
+  refineBinaryMaskWithGrabCut,
+  renderSomOverlayDataUrl,
+  smoothContourStaircases,
+} from '@/lib/som-segment';
 import {
   loadCustomRulesLocal,
   pickRepairSkill,
@@ -100,6 +118,7 @@ import type {
   AgentToolLogEntry,
   AspectRatio,
   ChatArtifactItem,
+  ChatGeneratedVersion,
   ChatImageAttachment,
   ContractRequirementItem,
   CustomLook,
@@ -297,6 +316,20 @@ function makeInitialHistoryMap(): Record<string, ProjectHistoryTrack> {
   return map;
 }
 
+const INSPECTOR_WIDTH_STORAGE_KEY = 'dodo_inspector_width_v1';
+const UI_SCALE_STORAGE_KEY = 'dodo_ui_scale_v1';
+const DEFAULT_INSPECTOR_WIDTH = 360;
+const MIN_INSPECTOR_WIDTH = 280;
+
+function getMaxInspectorWidth(): number {
+  if (typeof window === 'undefined') return 720;
+  return Math.max(460, Math.min(820, Math.floor(window.innerWidth * 0.6)));
+}
+
+function clampInspectorWidth(w: number): number {
+  return Math.max(MIN_INSPECTOR_WIDTH, Math.min(getMaxInspectorWidth(), Math.round(w)));
+}
+
 export default function DodoStudio() {
   const [projects, setProjects] = useState<StudioProject[]>(INITIAL_PROJECTS);
   const projectsRef = useRef<StudioProject[]>(INITIAL_PROJECTS);
@@ -304,6 +337,10 @@ export default function DodoStudio() {
   const activeProjectIdRef = useRef<string>(INITIAL_PROJECTS[0].id);
 
   const [rightTab, setRightTab] = useState<RightPanelTab>('chat');
+  const [inspectorWidth, setInspectorWidth] = useState<number>(DEFAULT_INSPECTOR_WIDTH);
+  const [isResizingInspector, setIsResizingInspector] = useState(false);
+  const inspectorResizeCleanupRef = useRef<(() => void) | null>(null);
+  const inspectorWidthRef = useRef<number>(DEFAULT_INSPECTOR_WIDTH);
   const [activeTool, setActiveTool] = useState<StudioTool>('select');
   const [activeLayerId, setActiveLayerId] = useState<string>(INITIAL_PROJECTS[0].layers[0]?.id ?? '');
   const [selectedSegmentIds, setSelectedSegmentIds] = useState<string[]>([]);
@@ -326,10 +363,11 @@ export default function DodoStudio() {
   const [cropAspect, setCropAspect] = useState<'free' | '16:9' | '4:3' | '1:1' | '3:4' | '9:16'>('free');
   const [panOffset, setPanOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [zoom, setZoom] = useState(1);
-  const [scrollBehavior, setScrollBehavior] = useState<ScrollBehaviorMode>('pan');
-  const [segmentEngine, setSegmentEngine] = useState<SegmentEngineMode>('fal-matte');
+  const [scrollBehavior, setScrollBehavior] = useState<ScrollBehaviorMode>('zoom');
+  const [segmentEngine, setSegmentEngine] = useState<SegmentEngineMode>('decision-som');
   const [maskDisplayMode, setMaskDisplayMode] = useState<MaskDisplayMode>('both');
   const [showSegmentLabels, setShowSegmentLabels] = useState(true);
+  const [uiScale, setUiScale] = useState<number>(1);
   const [trackpadGuideOpen, setTrackpadGuideOpen] = useState(false);
   const [textIdeas, setTextIdeas] = useState<TextIdeaOption[]>([]);
   const [isToolAiWorking, setIsToolAiWorking] = useState(false);
@@ -337,8 +375,6 @@ export default function DodoStudio() {
   const [samStatus, setSamStatus] = useState<string | null>(null);
   const [worldModel, setWorldModel] = useState<WorldModelState | null>(null);
   const [isBuildingWorld, setIsBuildingWorld] = useState(false);
-  const [worldStatus, setWorldStatus] = useState<string | null>(null);
-  const [worldError, setWorldError] = useState<string | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [analysis, setAnalysis] = useState<ImageAnalysisMetrics | null>(null);
@@ -426,8 +462,18 @@ export default function DodoStudio() {
   useEffect(() => {
     if (hydratedRef.current) return;
     hydratedRef.current = true;
-    loadAllProjectsLocal().then((saved) => {
-      const userProjects = saved.filter((p) => !LEGACY_SAMPLE_IDS.has(p.id) && p.currentImageDataUrl);
+    void (async () => {
+      try {
+        const savedScale = Number(window.localStorage.getItem(UI_SCALE_STORAGE_KEY));
+        if (Number.isFinite(savedScale) && savedScale >= 0.85 && savedScale <= 1.35) {
+          setUiScale(savedScale);
+        }
+      } catch {
+        // Ignore storage errors
+      }
+      const saved = await loadAllProjectsLocal();
+      const userProjects = saved.filter((p) => !LEGACY_SAMPLE_IDS.has(p.id));
+      let nextActiveProjectId = activeProjectIdRef.current;
       if (userProjects.length > 0) {
         const seededHistory: Record<string, ProjectHistoryTrack> = {};
         for (const p of userProjects) {
@@ -438,26 +484,36 @@ export default function DodoStudio() {
         }
         setProjects(userProjects);
         projectsRef.current = userProjects;
+        nextActiveProjectId = userProjects[0].id;
         setActiveProjectId(userProjects[0].id);
         activeProjectIdRef.current = userProjects[0].id;
         setActiveLayerId(userProjects[0].layers[0]?.id ?? '');
         setHistoryByProject(seededHistory);
         historyRef.current = seededHistory;
-        setGenerationMode('image_edit');
+        setGenerationMode(userProjects[0].currentImageDataUrl ? 'image_edit' : 'text_to_image');
       }
-    });
-    void Promise.resolve().then(() => {
-      const savedChats = loadChatSessionsLocal();
-      if (savedChats.length > 0) {
-        setSessions(savedChats);
-        setActiveSessionId(savedChats[0].id);
+
+      // Hydrate full chat sessions (including pasted refs & generated images) from IndexedDB first
+      const idbChats = await loadAllChatSessionsIdb();
+      if (idbChats.length > 0) {
+        setSessions(idbChats);
+        const owned = idbChats.find((s) => s.projectId === nextActiveProjectId);
+        setActiveSessionId(owned ? owned.id : idbChats[0].id);
+      } else {
+        const legacyChats = loadChatSessionsLocal();
+        if (legacyChats.length > 0) {
+          setSessions(legacyChats);
+          const owned = legacyChats.find((s) => s.projectId === nextActiveProjectId);
+          setActiveSessionId(owned ? owned.id : legacyChats[0].id);
+          void saveChatSessionsIdb(legacyChats);
+        }
       }
       setCustomRules(loadCustomRulesLocal());
       const savedProvider = loadLlmProviderLocal();
       setLlmProvider(savedProvider);
       llmProviderRef.current = savedProvider;
       chatsHydratedRef.current = true;
-    });
+    })();
     fetch('/api/studio/providers')
       .then((res) => (res.ok ? res.json() : null))
       .then((data: { providers?: ProviderAvailabilityMap; imageGen?: ImageGenAvailability } | null) => {
@@ -467,11 +523,25 @@ export default function DodoStudio() {
       .catch(() => undefined);
   }, []);
 
-  // Persist chat sessions after hydration
+  // Persist full chat sessions (including large pasted/generated images) into IndexedDB
   useEffect(() => {
     if (!chatsHydratedRef.current) return;
-    saveChatSessionsLocal(sessions);
+    const timer = window.setTimeout(() => {
+      void saveChatSessionsIdb(sessions);
+      saveChatSessionsLocal(sessions);
+    }, 180);
+    return () => window.clearTimeout(timer);
   }, [sessions]);
+
+  const handleChangeUiScale = useCallback((nextScale: number) => {
+    const clamped = Math.max(0.85, Math.min(1.35, Number(nextScale.toFixed(2))));
+    setUiScale(clamped);
+    try {
+      window.localStorage.setItem(UI_SCALE_STORAGE_KEY, String(clamped));
+    } catch {
+      // Ignore storage failures
+    }
+  }, []);
 
   // Auto-generate live cropped segment thumbnails from actual image pixels whenever image/segments load
   useEffect(() => {
@@ -683,9 +753,11 @@ export default function DodoStudio() {
     showNotice(`Redid: ${snap.label}`);
   }, [showNotice]);
 
+  const segmentEpochRef = useRef<Record<string, number>>({});
   const runAutoSegmentForImage = useCallback(
     async (imageDataUrl: string, targetProjectId: string, imageVersionIdOverride?: string) => {
       if (!imageDataUrl) return;
+      const startEpoch = segmentEpochRef.current[targetProjectId] ?? 0;
       setSegmentingProjectId(targetProjectId);
       try {
         const img = await loadImageElement(imageDataUrl);
@@ -718,6 +790,10 @@ export default function DodoStudio() {
           return;
         }
 
+        if ((segmentEpochRef.current[targetProjectId] ?? 0) !== startEpoch) {
+          // A newer SoM / AI Matte Loop / Pixel-Flow result arrived while background Scan ran — never overwrite it.
+          return;
+        }
         const currentProj = projectsRef.current.find((p) => p.id === targetProjectId);
         const verId =
           imageVersionIdOverride ?? currentProj?.imageVersionId ?? `imgver_${Date.now()}`;
@@ -949,12 +1025,12 @@ export default function DodoStudio() {
     };
     historyRef.current = nextHist;
     setHistoryByProject(nextHist);
+    void saveProjectLocal(blank);
 
     const freshChat = { ...createEmptyChatSession(), projectId: blank.id };
     setSessions((prev) => [freshChat, ...prev]);
     setActiveSessionId(freshChat.id);
     setRightTab('chat');
-    void saveProjectLocal(blank);
     showNotice(`Created blank project "${blank.name}".`);
   }, [handleStopRunning, showNotice]);
 
@@ -1272,6 +1348,86 @@ export default function DodoStudio() {
       if (rafId) window.cancelAnimationFrame(rafId);
     };
   }, []);
+
+  // Hydrate persisted inspector width & clamp cleanly on viewport resize
+  useEffect(() => {
+    let rafId = 0;
+    try {
+      const saved = Number(localStorage.getItem(INSPECTOR_WIDTH_STORAGE_KEY));
+      if (Number.isFinite(saved) && saved >= MIN_INSPECTOR_WIDTH) {
+        const clamped = clampInspectorWidth(saved);
+        inspectorWidthRef.current = clamped;
+        rafId = window.requestAnimationFrame(() => setInspectorWidth(clamped));
+      }
+    } catch {
+      // Ignore storage failures
+    }
+    const handleWindowResize = () => {
+      const next = clampInspectorWidth(inspectorWidthRef.current);
+      if (next !== inspectorWidthRef.current) {
+        inspectorWidthRef.current = next;
+        setInspectorWidth(next);
+      }
+    };
+    window.addEventListener('resize', handleWindowResize);
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', handleWindowResize);
+      inspectorResizeCleanupRef.current?.();
+      inspectorResizeCleanupRef.current = null;
+    };
+  }, []);
+
+  const persistInspectorWidth = useCallback((w: number) => {
+    const clamped = clampInspectorWidth(w);
+    inspectorWidthRef.current = clamped;
+    setInspectorWidth(clamped);
+    try {
+      localStorage.setItem(INSPECTOR_WIDTH_STORAGE_KEY, String(clamped));
+    } catch {
+      // Ignore storage failures
+    }
+  }, []);
+
+  const handleInspectorResizeStart = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      inspectorResizeCleanupRef.current?.();
+
+      const startX = e.clientX;
+      const startWidth = inspectorWidthRef.current;
+      const prevCursor = document.body.style.cursor;
+      const prevUserSelect = document.body.style.userSelect;
+      document.body.style.cursor = 'col-resize';
+      document.body.style.userSelect = 'none';
+      setIsResizingInspector(true);
+
+      const handleMove = (ev: PointerEvent) => {
+        const next = clampInspectorWidth(startWidth + (startX - ev.clientX));
+        inspectorWidthRef.current = next;
+        setInspectorWidth(next);
+      };
+
+      const finish = () => {
+        window.removeEventListener('pointermove', handleMove);
+        window.removeEventListener('pointerup', finish);
+        window.removeEventListener('pointercancel', finish);
+        document.body.style.cursor = prevCursor;
+        document.body.style.userSelect = prevUserSelect;
+        setIsResizingInspector(false);
+        inspectorResizeCleanupRef.current = null;
+        persistInspectorWidth(inspectorWidthRef.current);
+      };
+
+      inspectorResizeCleanupRef.current = finish;
+      window.addEventListener('pointermove', handleMove);
+      window.addEventListener('pointerup', finish);
+      window.addEventListener('pointercancel', finish);
+    },
+    [persistInspectorWidth]
+  );
 
   const handleCloseTrackpadGuide = useCallback(() => {
     setTrackpadGuideOpen(false);
@@ -1612,101 +1768,310 @@ export default function DodoStudio() {
   );
 
   const handlePrecisionMaskSegment = useCallback(
-    async (segId: string) => {
+    async (segId: string, maxPasses = 3) => {
       const proj = projectsRef.current.find((p) => p.id === activeProjectIdRef.current) ?? activeProject;
       const seg = visibleSegments.find((s) => s.id === segId);
       if (!proj.currentImageDataUrl || !seg) {
-        showNotice('Select a segment first before running Precision Mask.');
+        showNotice('Select a segment first before running AI Matte Loop.');
         return;
       }
       setIsSamLoading(true);
-      setSamStatus(`AI Matte masking "${seg.name}"...`);
+      setSamStatus(`AI Matte pass 1/${maxPasses} "${seg.name}"...`);
       try {
         const img = await loadImageElement(proj.currentImageDataUrl);
-        const ratio = img.naturalWidth / Math.max(1, img.naturalHeight);
-        const aspect =
-          ratio > 1.55 ? '16:9' : ratio > 1.2 ? '4:3' : ratio > 0.85 ? '1:1' : ratio > 0.65 ? '3:4' : '9:16';
-        const srcUrl = await downscaleToDataUrl(proj.currentImageDataUrl, 1024);
+        const srcW = img.naturalWidth || img.width;
+        const srcH = img.naturalHeight || img.height;
 
-        const res = await fetch('/api/studio/segment-matte', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            imageDataUrl: srcUrl,
-            targetName: seg.name,
-            dominantColor: seg.dominantColor,
-            aspectRatio: aspect,
-          }),
-        });
-        const data = (await res.json().catch(() => ({}))) as {
-          matteDataUrl?: string;
-          polarity?: 'white_on_black' | 'green_on_black';
-          error?: string;
+        // Crop small parts (watch, shoes, face) with 35% padding so the matte model sees full detail
+        let cropBox: { x: number; y: number; w: number; h: number } | null = null;
+        let sourceDataUrl = '';
+        let cropAspect = '4:3';
+        let verifyDrawable: CanvasImageSource = img;
+
+        if (seg.bbox.w < 0.48 && seg.bbox.h < 0.56) {
+          const pad = 0.35;
+          const bx = Math.max(0, seg.bbox.x - seg.bbox.w * pad);
+          const by = Math.max(0, seg.bbox.y - seg.bbox.h * pad);
+          const bw = Math.min(1 - bx, seg.bbox.w * (1 + pad * 2));
+          const bh = Math.min(1 - by, seg.bbox.h * (1 + pad * 2));
+          cropBox = { x: bx, y: by, w: bw, h: bh };
+          const c = document.createElement('canvas');
+          const cw = Math.max(64, Math.round(bw * srcW));
+          const ch = Math.max(64, Math.round(bh * srcH));
+          const sc = Math.min(1, 1024 / Math.max(cw, ch));
+          c.width = Math.max(64, Math.round(cw * sc));
+          c.height = Math.max(64, Math.round(ch * sc));
+          const cctx = c.getContext('2d');
+          if (cctx) {
+            cctx.drawImage(img, Math.round(bx * srcW), Math.round(by * srcH), cw, ch, 0, 0, c.width, c.height);
+            sourceDataUrl = c.toDataURL('image/jpeg', 0.9);
+            verifyDrawable = c;
+          }
+          const cr = c.width / Math.max(1, c.height);
+          cropAspect = cr > 1.55 ? '16:9' : cr > 1.2 ? '4:3' : cr > 0.85 ? '1:1' : cr > 0.65 ? '3:4' : '9:16';
+        } else {
+          const ratio = srcW / Math.max(1, srcH);
+          cropAspect = ratio > 1.55 ? '16:9' : ratio > 1.2 ? '4:3' : ratio > 0.85 ? '1:1' : ratio > 0.65 ? '3:4' : '9:16';
+          sourceDataUrl = await downscaleToDataUrl(proj.currentImageDataUrl, 1024);
+        }
+
+        const describeTarget = (name: string) => {
+          const lower = name.trim().toLowerCase();
+          if (lower === 'upper clothing') return 'the entire olive/colored upper jacket (both sleeves, cuffs, collar, zipper, shoulders, and hem — NOT pants, hands, face, or wall)';
+          if (lower === 'lower clothing') return 'the entire pants/trousers (both legs, pockets, waist to ankles — NOT jacket, shoes, hands, or floor)';
+          if (lower === 'accessory') return 'the entire watch/accessory (dial, bezel, lugs, crown, buckle, and both straps — NOT the beige wall, stone pedestal, or shadow)';
+          return name;
         };
-        if (!res.ok || !data.matteDataUrl) {
-          throw new Error(data.error ?? 'AI Matte generation failed.');
+        const targetDesc = describeTarget(seg.name);
+
+        let best: {
+          score: number;
+          passed: boolean;
+          polygon: NormalizedPoint[];
+          bbox: { x: number; y: number; w: number; h: number };
+          maskDataUrl?: string;
+          fgRatio: number;
+          pass: number;
+          note: string;
+        } | null = null;
+
+        let lastOverlayUrl = '';
+        let correctionNote = '';
+        const passLogs: string[] = [];
+
+        for (let pass = 1; pass <= maxPasses; pass++) {
+          setSamStatus(`AI Matte pass ${pass}/${maxPasses} "${seg.name}"...`);
+          const res = await fetch('/api/studio/segment-matte', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              imageDataUrl: sourceDataUrl,
+              overlayDataUrl: pass > 1 ? lastOverlayUrl : undefined,
+              targetName: targetDesc,
+              dominantColor: seg.dominantColor,
+              aspectRatio: cropAspect,
+              correctionNote: pass > 1 ? correctionNote : undefined,
+              pass,
+            }),
+          });
+          const data = (await res.json().catch(() => ({}))) as {
+            matteDataUrl?: string;
+            polarity?: 'white_on_black' | 'green_on_black';
+            error?: string;
+          };
+          if (!res.ok || !data.matteDataUrl) {
+            if (!best) throw new Error(data.error ?? 'AI Matte generation failed.');
+            break;
+          }
+
+          const matteImg = await loadImageElement(data.matteDataUrl);
+          const scale = Math.min(1, 512 / Math.max(matteImg.naturalWidth, matteImg.naturalHeight));
+          const mw = Math.max(32, Math.round(matteImg.naturalWidth * scale));
+          const mh = Math.max(32, Math.round(matteImg.naturalHeight * scale));
+          const cvs = document.createElement('canvas');
+          cvs.width = mw;
+          cvs.height = mh;
+          const ctx = cvs.getContext('2d');
+          if (!ctx) throw new Error('Canvas unavailable.');
+          ctx.drawImage(matteImg, 0, 0, mw, mh);
+          const rgba = ctx.getImageData(0, 0, mw, mh).data;
+          const parsed = extractMaskFromBinaryMatte({
+            rgba,
+            width: mw,
+            height: mh,
+            polarity: data.polarity ?? 'auto',
+            emitDataUrl: !cropBox,
+          });
+          if (parsed.fgCount < 24 || parsed.polygon.length < 4) {
+            passLogs.push(`P${pass}: empty matte`);
+            correctionNote = `Mask came back empty. Paint the entire "${targetDesc}" pure solid white/green on pure #000000 black.`;
+            continue;
+          }
+
+          // Render cyan overlay directly over the image/crop and audit via gemini-decision-2!
+          const overlayPreview = renderMaskOverlayPreviewDataUrl(verifyDrawable, parsed.binary, mw, mh, 896);
+          lastOverlayUrl = overlayPreview;
+
+          setSamStatus(`Decision 2 verifying pass ${pass}/${maxPasses}...`);
+          let score = 70;
+          let passed = false;
+          let note = 'Decision 2 check skipped';
+          try {
+            const vRes = await fetch('/api/studio/decide', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                mode: 'mask_verify',
+                originalImageUrl: sourceDataUrl,
+                overlayImageUrl: overlayPreview,
+                targetName: targetDesc,
+              }),
+            });
+            const vData = (await vRes.json().catch(() => ({}))) as {
+              maskVerdict?: {
+                passed: boolean;
+                score: number;
+                issue: string;
+                correctionNote: string;
+              };
+            };
+            if (vRes.ok && vData.maskVerdict) {
+              score = vData.maskVerdict.score;
+              passed = vData.maskVerdict.passed;
+              note = `${score}/100${passed ? ' PASS' : ` (${vData.maskVerdict.issue})`}`;
+              correctionNote = vData.maskVerdict.correctionNote;
+            }
+          } catch {
+            // Keep matte even if verification endpoint is unavailable
+          }
+          passLogs.push(`P${pass}: ${note}`);
+
+          // Project cropped matte mask back into full-image coordinates when cropBox was used
+          let finalPoly = parsed.polygon;
+          let finalBbox = parsed.bbox;
+          let finalMaskDataUrl = parsed.maskDataUrl;
+          if (cropBox) {
+            const fullW = Math.min(384, srcW);
+            const fullH = Math.max(48, Math.round((fullW * srcH) / Math.max(1, srcW)));
+            const isPortrait = srcH > srcW;
+            const fw = isPortrait ? Math.max(48, Math.round((384 * srcW) / Math.max(1, srcH))) : fullW;
+            const fh = isPortrait ? 384 : fullH;
+            const fullBin = new Uint8Array(fw * fh);
+            for (let y = 0; y < fh; y++) {
+              const ny = (y + 0.5) / fh;
+              if (ny < cropBox.y || ny > cropBox.y + cropBox.h) continue;
+              const cy = Math.max(0, Math.min(mh - 1, Math.floor(((ny - cropBox.y) / cropBox.h) * mh)));
+              for (let x = 0; x < fw; x++) {
+                const nx = (x + 0.5) / fw;
+                if (nx < cropBox.x || nx > cropBox.x + cropBox.w) continue;
+                const cx = Math.max(0, Math.min(mw - 1, Math.floor(((nx - cropBox.x) / cropBox.w) * mw)));
+                fullBin[y * fw + x] = parsed.binary[cy * mw + cx];
+              }
+            }
+            const cleanedFull = cleanBinaryMask(fullBin, fw, fh, 0.015);
+            const fullBounds = computeMaskBounds(cleanedFull, fw, fh);
+            finalBbox = fullBounds.bbox;
+            finalPoly = traceSharpMaskContour(cleanedFull, fw, fh, 260, 0.002);
+            finalMaskDataUrl = buildBinaryMaskDataUrl(cleanedFull, fw, fh);
+          }
+
+          if (!best || score >= best.score) {
+            best = {
+              score,
+              passed,
+              polygon: finalPoly,
+              bbox: finalBbox,
+              maskDataUrl: finalMaskDataUrl,
+              fgRatio: parsed.fgRatio,
+              pass,
+              note,
+            };
+          }
+          if (passed) break;
         }
 
-        const matteImg = await loadImageElement(data.matteDataUrl);
-        const scale = Math.min(1, 512 / Math.max(matteImg.naturalWidth, matteImg.naturalHeight));
-        const mw = Math.max(32, Math.round(matteImg.naturalWidth * scale));
-        const mh = Math.max(32, Math.round(matteImg.naturalHeight * scale));
-        const cvs = document.createElement('canvas');
-        cvs.width = mw;
-        cvs.height = mh;
-        const ctx = cvs.getContext('2d');
-        if (!ctx) throw new Error('Canvas unavailable.');
-        ctx.drawImage(matteImg, 0, 0, mw, mh);
-        const rgba = ctx.getImageData(0, 0, mw, mh).data;
-        const parsed = extractMaskFromBinaryMatte({
-          rgba,
-          width: mw,
-          height: mh,
-          polarity: data.polarity ?? 'auto',
-          emitDataUrl: true,
-        });
-        if (parsed.fgCount < 24 || parsed.polygon.length < 4) {
-          throw new Error('Matte came back empty. Try Pixel-Flow or another segment name.');
+        if (!best || best.polygon.length < 4) {
+          throw new Error('Recursive AI Matte produced no usable mask.');
         }
 
-        const thumb = parsed.maskDataUrl
-          ? await extractSegmentThumbnailFromMask(img, parsed.maskDataUrl, parsed.bbox, 84)
-          : extractSegmentThumbnail(img, parsed.bbox, 84, parsed.polygon);
+        const thumb = best.maskDataUrl
+          ? await extractSegmentThumbnailFromMask(img, best.maskDataUrl, best.bbox, 84)
+          : extractSegmentThumbnail(img, best.bbox, 84, best.polygon);
 
+        // Also update/create ONE clean inverse Background segment from current foreground masks!
+        let nextInverseBg: { bbox: { x: number; y: number; w: number; h: number }; polygon: NormalizedPoint[]; maskDataUrl?: string } | null = null;
+        if (best.maskDataUrl && seg.category !== 'background') {
+          try {
+            const bw = srcH > srcW ? Math.max(48, Math.round((256 * srcW) / Math.max(1, srcH))) : 256;
+            const bh = srcH > srcW ? 256 : Math.max(48, Math.round((256 * srcH) / Math.max(1, srcW)));
+            const fgMasks: Uint8Array[] = [];
+            const fgSegs = visibleSegments.filter((s) => !s.isGroup && s.category !== 'background' && s.id !== segId);
+            const maskUrls = [...fgSegs.map((s) => s.maskDataUrl).filter((u): u is string => Boolean(u)), best.maskDataUrl];
+            for (const mu of maskUrls) {
+              const mi = await loadImageElement(mu);
+              const mc = document.createElement('canvas');
+              mc.width = bw;
+              mc.height = bh;
+              const mctx = mc.getContext('2d');
+              if (!mctx) continue;
+              mctx.drawImage(mi, 0, 0, bw, bh);
+              const md = mctx.getImageData(0, 0, bw, bh).data;
+              const bin = new Uint8Array(bw * bh);
+              for (let i = 0; i < bw * bh; i++) {
+                if (md[i * 4 + 3] > 96) bin[i] = 1;
+              }
+              fgMasks.push(bin);
+            }
+            if (fgMasks.length > 0) {
+              const invBin = buildInverseBackgroundBinary(fgMasks, bw, bh);
+              const invBounds = computeMaskBounds(invBin, bw, bh);
+              if (invBounds.fgCount > 24) {
+                nextInverseBg = {
+                  bbox: invBounds.bbox,
+                  polygon: traceSharpMaskContour(invBin, bw, bh, 220, 0.0024),
+                  maskDataUrl: buildBinaryMaskDataUrl(invBin, bw, bh),
+                };
+              }
+            }
+          } catch {
+            // Optional inverse background update
+          }
+        }
+
+        segmentEpochRef.current[proj.id] = (segmentEpochRef.current[proj.id] ?? 0) + 1;
         commitProjectUpdate(
-          (p) => ({
-            ...p,
-            segments: p.segments.map((s) =>
+          (p) => {
+            const updatedSegs = p.segments.map((s) =>
               s.id === segId
                 ? {
                     ...s,
-                    polygon: parsed.polygon,
-                    maskDataUrl: parsed.maskDataUrl,
-                    contourStyle: 'sharp',
-                    maskEngine: 'fal-matte',
-                    bbox: parsed.bbox,
+                    polygon: best.polygon,
+                    maskDataUrl: best.maskDataUrl,
+                    contourStyle: 'sharp' as const,
+                    maskEngine: 'fal-matte' as const,
+                    bbox: best.bbox,
                     thumbnailDataUrl: thumb,
-                    confidence: 0.98,
+                    confidence: Math.max(0.5, best.score / 100),
                   }
                 : s
-            ),
-          }),
-          `AI Matte: ${seg.name}`,
+            );
+            if (!nextInverseBg) return { ...p, segments: updatedSegs };
+            const nonBg = updatedSegs.filter((s) => s.category !== 'background');
+            const bgSeg: StudioSegment = {
+              id: `seg_bg_inverse`,
+              name: 'background',
+              category: 'background',
+              bbox: nextInverseBg.bbox,
+              polygon: nextInverseBg.polygon,
+              maskDataUrl: nextInverseBg.maskDataUrl,
+              contourStyle: 'sharp',
+              maskEngine: 'fal-matte',
+              protected: false,
+              locked: false,
+              visible: true,
+              selected: false,
+              confidence: 0.96,
+              ownerProjectId: proj.id,
+              imageVersionId: proj.imageVersionId,
+            };
+            return { ...p, segments: [...nonBg, bgSeg] };
+          },
+          `AI Matte Loop: ${seg.name} (${best.score}/100)`,
           'segment_gen',
           proj.id
         );
         setSelectedSegmentIds([segId]);
         addLog(
-          'ai_precision_matte',
+          'ai_precision_matte_loop',
           'segment_gen',
-          { target: seg.name, vertices: parsed.polygon.length, fgPct: Math.round(parsed.fgRatio * 100) },
+          { target: seg.name, bestScore: best.score, bestPass: best.pass, log: passLogs },
           'ok',
-          `AI Matte masked "${seg.name}" with ${parsed.polygon.length} sharp vertices.`
+          `AI Matte Loop "${seg.name}" [${passLogs.join(' → ')}].`
         );
-        showNotice(`AI Matte masked "${seg.name}" (${parsed.polygon.length} sharp vertices).`);
+        showNotice(`AI Matte "${seg.name}" ${passLogs.join(' → ')} (kept P${best.pass}).`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Precision mask failed.';
-        addLog('ai_precision_matte', 'segment_gen', { target: seg.name }, 'error', msg);
+        addLog('ai_precision_matte_loop', 'segment_gen', { target: seg.name }, 'error', msg);
         showNotice(`AI Matte error: ${msg}`);
       } finally {
         setIsSamLoading(false);
@@ -1802,65 +2167,694 @@ export default function DodoStudio() {
     }
   }, [activeProject, addLog, commitProjectUpdate, showNotice, visibleSegments]);
 
-  const handleRunNeuralSam = useCallback(async () => {
+  // Set-of-Mark Superpixels + gemini-decision-2 Oracle (replaces SlimSAM per idea.md)
+  const runSomTargetMask = useCallback(
+    async (params: {
+      img: HTMLImageElement;
+      proj: StudioProject;
+      targetName?: string;
+      seedPoint?: NormalizedPoint;
+      existingSeg?: StudioSegment;
+    }): Promise<StudioSegment | null> => {
+      const { img, proj, targetName, seedPoint, existingSeg } = params;
+      const srcW = img.naturalWidth || img.width;
+      const srcH = img.naturalHeight || img.height;
+
+      // When re-masking an existing segment, zoom straight into its bbox (+22% padding)
+      // for ~3x finer superpixel resolution on sunlit shoulders, collars, and cuffs!
+      let zoomCrop: { sx: number; sy: number; sw: number; sh: number } | undefined;
+      let normBox = { x: 0, y: 0, w: 1, h: 1 };
+      if (existingSeg && !seedPoint) {
+        const eb = existingSeg.bbox;
+        if (eb.w < 0.78 || eb.h < 0.78) {
+          const pad = 0.22;
+          const bx = Math.max(0, eb.x - eb.w * pad);
+          const by = Math.max(0, eb.y - eb.h * pad);
+          const bw = Math.min(1 - bx, eb.w * (1 + pad * 2));
+          const bh = Math.min(1 - by, eb.h * (1 + pad * 2));
+          normBox = { x: bx, y: by, w: bw, h: bh };
+          zoomCrop = {
+            sx: Math.round(bx * srcW),
+            sy: Math.round(by * srcH),
+            sw: Math.max(48, Math.round(bw * srcW)),
+            sh: Math.max(48, Math.round(bh * srcH)),
+          };
+        }
+      }
+
+      setSamStatus(zoomCrop ? `Zooming ${existingSeg?.name ?? 'target'} (3×)...` : 'Splitting SLIC superpixels...');
+      const base = extractRegionRgba(img, srcW, srcH, 320, zoomCrop);
+      const sp = computeSlicSuperpixels(base.rgba, base.width, base.height, zoomCrop ? 28 : 38, 14);
+      if (sp.regions.length === 0) return null;
+
+      let seedRegionId: number | undefined;
+      if (seedPoint) {
+        const px = Math.max(0, Math.min(sp.width - 1, Math.floor(seedPoint.x * sp.width)));
+        const py = Math.max(0, Math.min(sp.height - 1, Math.floor(seedPoint.y * sp.height)));
+        seedRegionId = sp.labelMap[py * sp.width + px];
+      }
+
+      const refinedTargetPrompt = (() => {
+        const raw = (targetName ?? '').trim();
+        const lower = raw.toLowerCase();
+        if (lower === 'upper clothing') {
+          return 'upper clothing (jacket, coat, shirt, or hoodie ONLY — NOT pants, trousers, shoes, face, hands, or wall)';
+        }
+        if (lower === 'lower clothing') {
+          return 'lower clothing (pants, trousers, jeans, or shorts ONLY — NOT jacket, shoes, hands, or background)';
+        }
+        if (lower === 'accessory') {
+          return 'the wearable accessory/watch ONLY (dial, bezel, crown, lugs, and straps — NOT the wall, pedestal, table, or shadow)';
+        }
+        return raw || undefined;
+      })();
+
+      let origDataUrl = '';
+      if (zoomCrop) {
+        const c = document.createElement('canvas');
+        c.width = Math.min(896, zoomCrop.sw);
+        c.height = Math.min(896, zoomCrop.sh);
+        const cctx = c.getContext('2d');
+        if (cctx) {
+          cctx.drawImage(img, zoomCrop.sx, zoomCrop.sy, zoomCrop.sw, zoomCrop.sh, 0, 0, c.width, c.height);
+          origDataUrl = c.toDataURL('image/jpeg', 0.88);
+        }
+      }
+      if (!origDataUrl) {
+        origDataUrl = await downscaleToDataUrl(proj.currentImageDataUrl, 960);
+      }
+      const overlayUrl = renderSomOverlayDataUrl(sp, img, zoomCrop, 960);
+      setSamStatus(`Decision 2 classifying ${sp.regions.length} regions...`);
+
+      const res = await fetch('/api/studio/segment-som', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'target',
+          originalImageUrl: origDataUrl,
+          overlayImageUrl: overlayUrl,
+          regionIds: sp.regions.map((r) => r.id),
+          targetName: refinedTargetPrompt,
+          seedRegionId,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        probabilities?: Record<string, number>;
+        latencyMs?: number;
+        error?: string;
+      };
+      if (!res.ok || !data.probabilities) {
+        throw new Error(data.error ?? 'Decision 2 SoM oracle failed.');
+      }
+
+      const probs = { ...data.probabilities };
+      // Always guarantee clicked seed region starts in foreground
+      if (typeof seedRegionId === 'number') {
+        probs[String(seedRegionId)] = Math.max(probs[String(seedRegionId)] ?? 0, 0.92);
+      }
+
+      let snapped = buildSnappedTargetMaskFromProbabilities({
+        superpixels: sp,
+        probabilities: probs,
+        fgThreshold: 0.62,
+        bgThreshold: 0.25,
+      });
+
+      // Pass 2: Zoom into uncertain border band (12% padding) for finer edge refinement!
+      if (!zoomCrop && snapped.uncertainBbox && snapped.uncertainCount > sp.width * sp.height * 0.04) {
+        try {
+          setSamStatus('Pass 2 zooming uncertain edge...');
+          const pad = 0.12;
+          const u = snapped.uncertainBbox;
+          const bx = Math.max(0, u.x - u.w * pad);
+          const by = Math.max(0, u.y - u.h * pad);
+          const bw = Math.min(1 - bx, u.w * (1 + pad * 2));
+          const bh = Math.min(1 - by, u.h * (1 + pad * 2));
+          if (bw < 0.88 || bh < 0.88) {
+            const crop = {
+              sx: Math.round(bx * srcW),
+              sy: Math.round(by * srcH),
+              sw: Math.max(40, Math.round(bw * srcW)),
+              sh: Math.max(40, Math.round(bh * srcH)),
+            };
+            const cropRgba = extractRegionRgba(img, srcW, srcH, 192, crop);
+            const cropSp = computeSlicSuperpixels(cropRgba.rgba, cropRgba.width, cropRgba.height, 24, 16);
+            const cropCanvas = document.createElement('canvas');
+            cropCanvas.width = Math.min(768, crop.sw);
+            cropCanvas.height = Math.min(768, crop.sh);
+            const cropCtx = cropCanvas.getContext('2d');
+            if (cropCtx && cropSp.regions.length >= 4) {
+              cropCtx.drawImage(img, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, cropCanvas.width, cropCanvas.height);
+              const cropOrigUrl = cropCanvas.toDataURL('image/jpeg', 0.86);
+              const cropOverlayUrl = renderSomOverlayDataUrl(cropSp, img, crop, 768);
+              const res2 = await fetch('/api/studio/segment-som', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  mode: 'target',
+                  originalImageUrl: cropOrigUrl,
+                  overlayImageUrl: cropOverlayUrl,
+                  regionIds: cropSp.regions.map((r) => r.id),
+                  targetName: targetName ?? 'the foreground object being refined',
+                }),
+              });
+              const data2 = (await res2.json().catch(() => ({}))) as {
+                probabilities?: Record<string, number>;
+              };
+              if (res2.ok && data2.probabilities) {
+                // Fuse refined crop probabilities back into uncertain pixels of base mask
+                const refined = new Uint8Array(snapped.binary);
+                for (let y = 0; y < sp.height; y++) {
+                  const ny = (y + 0.5) / sp.height;
+                  if (ny < by || ny > by + bh) continue;
+                  const cy = Math.max(0, Math.min(cropSp.height - 1, Math.floor(((ny - by) / bh) * cropSp.height)));
+                  for (let x = 0; x < sp.width; x++) {
+                    const nx = (x + 0.5) / sp.width;
+                    if (nx < bx || nx > bx + bw) continue;
+                    const idx = y * sp.width + x;
+                    const p1 = probs[String(sp.labelMap[idx])] ?? 0;
+                    if (p1 > 0.25 && p1 < 0.72) {
+                      const cx = Math.max(0, Math.min(cropSp.width - 1, Math.floor(((nx - bx) / bw) * cropSp.width)));
+                      const p2 = data2.probabilities[String(cropSp.labelMap[cy * cropSp.width + cx])] ?? p1;
+                      refined[idx] = p2 >= 0.5 ? 1 : 0;
+                    }
+                  }
+                }
+                const cleanedRefined = cleanBinaryMask(refined, sp.width, sp.height, 0.015);
+                const { bbox, fgCount } = computeMaskBounds(cleanedRefined, sp.width, sp.height);
+                if (fgCount > 0) {
+                  snapped = {
+                    ...snapped,
+                    binary: cleanedRefined,
+                    fgCount,
+                    bbox,
+                    polygon: traceSharpMaskContour(cleanedRefined, sp.width, sp.height, 220, 0.0024),
+                    maskDataUrl: buildBinaryMaskDataUrl(cleanedRefined, sp.width, sp.height),
+                  };
+                }
+              }
+            }
+          }
+        } catch {
+          // Keep Pass 1 snapped mask if Pass 2 fails
+        }
+      }
+
+      if (snapped.fgCount === 0 || snapped.polygon.length < 4) return null;
+
+      // Project zoomed crop mask & polygon back to full image coordinates when zoomCrop was used
+      let finalBbox = snapped.bbox;
+      let finalPolygon = snapped.polygon;
+      let finalMaskDataUrl = snapped.maskDataUrl;
+      if (zoomCrop) {
+        const fullRgba = extractRegionRgba(img, srcW, srcH, 384);
+        const fullW = fullRgba.width;
+        const fullH = fullRgba.height;
+        const fullBinary = new Uint8Array(fullW * fullH);
+        const outsideClamp = new Uint8Array(fullW * fullH);
+        let projectedFg = 0;
+        for (let y = 0; y < fullH; y++) {
+          const ny = (y + 0.5) / fullH;
+          const inY = ny >= normBox.y && ny <= normBox.y + normBox.h;
+          const cy = Math.max(0, Math.min(sp.height - 1, Math.floor(((ny - normBox.y) / normBox.h) * sp.height)));
+          for (let x = 0; x < fullW; x++) {
+            const idx = y * fullW + x;
+            const nx = (x + 0.5) / fullW;
+            const inside = inY && nx >= normBox.x && nx <= normBox.x + normBox.w;
+            if (!inside) {
+              // Hard-clamp everything outside the zoomed segment box so Re-mask NEVER leaks onto pants/wall
+              outsideClamp[idx] = 1;
+              continue;
+            }
+            const cx = Math.max(0, Math.min(sp.width - 1, Math.floor(((nx - normBox.x) / normBox.w) * sp.width)));
+            const v = snapped.binary[cy * sp.width + cx];
+            fullBinary[idx] = v;
+            if (v) projectedFg += 1;
+          }
+        }
+        // Collapse safety guard: if oracle lost almost the entire existing segment, keep existing mask
+        const existingArea = existingSeg ? existingSeg.bbox.w * existingSeg.bbox.h * fullW * fullH : 0;
+        if (existingSeg && existingArea > 0 && projectedFg < existingArea * 0.14) {
+          return existingSeg;
+        }
+        const polished = refineBinaryMaskWithGrabCut({
+          binary: fullBinary,
+          rgba: fullRgba.rgba,
+          width: fullW,
+          height: fullH,
+          borderRadius: 4,
+          iterations: 2,
+          protectMask: outsideClamp,
+        });
+        const cleanedFull = cleanBinaryMask(polished, fullW, fullH, 0.015);
+        const boundsFull = computeMaskBounds(cleanedFull, fullW, fullH);
+        if (boundsFull.fgCount > 0) {
+          finalBbox = boundsFull.bbox;
+          const rawPoly = traceSharpMaskContour(cleanedFull, fullW, fullH, 260, 0.0018);
+          finalPolygon = rawPoly.length >= 6 ? smoothContourStaircases(rawPoly, 2) : rawPoly;
+          finalMaskDataUrl = buildBinaryMaskDataUrl(cleanedFull, fullW, fullH);
+        }
+      }
+
+      const thumb = finalMaskDataUrl
+        ? await extractSegmentThumbnailFromMask(img, finalMaskDataUrl, finalBbox, 84)
+        : extractSegmentThumbnail(img, finalBbox, 84, finalPolygon);
+
+      if (existingSeg) {
+        return {
+          ...existingSeg,
+          bbox: finalBbox,
+          polygon: finalPolygon,
+          maskDataUrl: finalMaskDataUrl,
+          maskEngine: 'decision-som',
+          contourStyle: 'sharp',
+          thumbnailDataUrl: thumb,
+          confidence: 0.94,
+        };
+      }
+
+      const segId = `seg_som_${Date.now()}`;
+      return {
+        id: segId,
+        name: targetName || `SoM mask ${proj.segments.filter((s) => s.isCustomLasso).length + 1}`,
+        category: 'object',
+        bbox: finalBbox,
+        polygon: finalPolygon,
+        maskDataUrl: finalMaskDataUrl,
+        maskEngine: 'decision-som',
+        contourStyle: 'sharp',
+        protected: false,
+        locked: false,
+        visible: true,
+        selected: true,
+        confidence: 0.94,
+        thumbnailDataUrl: thumb,
+        ownerProjectId: proj.id,
+        imageVersionId: proj.imageVersionId,
+        isCustomLasso: true,
+      };
+    },
+    []
+  );
+
+  const handleRunDecisionSom = useCallback(async () => {
     const proj = projectsRef.current.find((p) => p.id === activeProjectIdRef.current) ?? activeProject;
-    if (!proj.currentImageDataUrl || visibleSegments.length === 0) {
-      showNotice('Open and scan an image first before refining with SlimSAM.');
+    if (!proj.currentImageDataUrl) {
+      showNotice('Open or generate an image first before running SoM segmentation.');
       return;
     }
     setIsSamLoading(true);
-    setSamStatus('Loading SlimSAM...');
+    setSamStatus('Splitting SLIC superpixels...');
     try {
-      const srcUrl = await downscaleToDataUrl(proj.currentImageDataUrl, 960);
       const img = await loadImageElement(proj.currentImageDataUrl);
-      const result = await refineAllSegmentsWithBrowserSam({
-        imageDataUrl: srcUrl,
-        segments: visibleSegments,
-        onProgress: (info) => {
-          setSamStatus(
-            typeof info.progress === 'number'
-              ? `${info.status} ${info.progress}%`
-              : info.status
-          );
-        },
+      const selectedTarget = visibleSegments.find(
+        (s) => selectedSegmentIds.includes(s.id) && !s.isGroup
+      );
+
+      // Mode A: Refine selected segment via SoM target trimap + Pass 2 edge zoom
+      if (selectedTarget) {
+        const refined = await runSomTargetMask({
+          img,
+          proj,
+          targetName: selectedTarget.name,
+          existingSeg: selectedTarget,
+        });
+        if (!refined) throw new Error(`Could not lock pixels for "${selectedTarget.name}".`);
+        commitProjectUpdate(
+          (p) => ({
+            ...p,
+            segments: p.segments.map((s) => (s.id === refined.id ? refined : s)),
+          }),
+          `SoM masked ${selectedTarget.name}`,
+          'manual',
+          proj.id
+        );
+        addLog(
+          'som_target_mask',
+          'manual',
+          { target: selectedTarget.name, vertices: refined.polygon?.length ?? 0 },
+          'ok',
+          `SoM Oracle masked "${selectedTarget.name}" (${refined.polygon?.length ?? 0} vertices).`
+        );
+        showNotice(`SoM Oracle masked "${selectedTarget.name}".`);
+        return;
+      }
+
+      // Mode B: Full-scene auto-segment via SLIC SoM + batched gemini-decision-2 choice + GrabCut snap
+      const srcW = img.naturalWidth || img.width;
+      const srcH = img.naturalHeight || img.height;
+      const base = extractRegionRgba(img, srcW, srcH, 340);
+      const sp = computeSlicSuperpixels(base.rgba, base.width, base.height, 38, 14);
+      const origDataUrl = await downscaleToDataUrl(proj.currentImageDataUrl, 960);
+      const overlayUrl = renderSomOverlayDataUrl(sp, img, undefined, 960);
+
+      setSamStatus(`Decision 2 classifying ${sp.regions.length} regions...`);
+      const res = await fetch('/api/studio/segment-som', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'scene',
+          originalImageUrl: origDataUrl,
+          overlayImageUrl: overlayUrl,
+          regionIds: sp.regions.map((r) => r.id),
+        }),
       });
+      const data = (await res.json().catch(() => ({}))) as {
+        choices?: Record<string, string>;
+        probabilitiesByRegion?: Record<string, Record<string, number>>;
+        protectedFlags?: Record<string, number>;
+        latencyMs?: number;
+        error?: string;
+      };
+      if (!res.ok || !data.choices) {
+        throw new Error(data.error ?? 'Decision 2 SoM scene classification failed.');
+      }
+
+      const rawSegs = buildSegmentsFromTaxonomy({
+        superpixels: sp,
+        choices: data.choices,
+        choiceProbabilities: data.probabilitiesByRegion,
+        protectedFlags: data.protectedFlags,
+        ownerProjectId: proj.id,
+        imageVersionId: proj.imageVersionId,
+      });
+      if (rawSegs.length === 0) {
+        throw new Error('SoM classification returned no contiguous segments.');
+      }
+
       const enriched = await Promise.all(
-        result.segments.map(async (seg) => ({
+        rawSegs.map(async (seg) => ({
           ...seg,
           thumbnailDataUrl: seg.maskDataUrl
             ? await extractSegmentThumbnailFromMask(img, seg.maskDataUrl, seg.bbox, 84)
             : extractSegmentThumbnail(img, seg.bbox, 84, seg.polygon),
         }))
       );
+      segmentEpochRef.current[proj.id] = (segmentEpochRef.current[proj.id] ?? 0) + 1;
       commitProjectUpdate(
         (p) => ({ ...p, segments: enriched }),
-        `SlimSAM refine (${result.refinedCount} masks)`,
+        `SoM scene segment (${enriched.length} parts)`,
         'manual',
         proj.id
       );
+      setSelectedSegmentIds([]);
       addLog(
-        'sam_neural_refine',
+        'som_scene_segment',
         'manual',
-        { device: result.device, refinedCount: result.refinedCount },
+        { regions: sp.regions.length, segments: enriched.length, latencyMs: data.latencyMs },
         'ok',
-        `SlimSAM (${result.device.toUpperCase()}) refined ${result.refinedCount} neural masks.`
+        `SoM Oracle segmented ${enriched.length} parts from ${sp.regions.length} superpixels in ${data.latencyMs ?? 0}ms.`
       );
       showNotice(
-        `SlimSAM (${result.device.toUpperCase()}) refined ${result.refinedCount} neural segment masks.`
+        `SoM Oracle segmented ${enriched.length} parts from ${sp.regions.length} regions (${((data.latencyMs ?? 0) / 1000).toFixed(1)}s).`
       );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'SlimSAM failed to load.';
-      addLog('sam_neural_refine', 'manual', {}, 'error', msg);
-      showNotice(`SlimSAM unavailable: ${msg}`);
+      const msg = err instanceof Error ? err.message : 'SoM segmentation failed.';
+      addLog('som_segment', 'manual', {}, 'error', msg);
+      showNotice(`SoM Oracle failed: ${msg}`);
     } finally {
       setIsSamLoading(false);
       setSamStatus(null);
     }
-  }, [activeProject, addLog, commitProjectUpdate, showNotice, visibleSegments]);
+  }, [activeProject, addLog, commitProjectUpdate, runSomTargetMask, selectedSegmentIds, showNotice, visibleSegments]);
+
+  const handleMaskSelectedSegment = useCallback(
+    async (segId: string) => {
+      if (segmentEngine === 'fal-matte') {
+        await handlePrecisionMaskSegment(segId);
+        return;
+      }
+      if (segmentEngine === 'pixel-flow') {
+        await handleRunPixelFlow();
+        return;
+      }
+      const proj = projectsRef.current.find((p) => p.id === activeProjectIdRef.current) ?? activeProject;
+      const seg = visibleSegments.find((s) => s.id === segId && !s.isGroup);
+      if (!proj.currentImageDataUrl || !seg) return;
+      setIsSamLoading(true);
+      setSamStatus(`Zooming "${seg.name}" (3×)...`);
+      try {
+        const img = await loadImageElement(proj.currentImageDataUrl);
+        const refined = await runSomTargetMask({
+          img,
+          proj,
+          targetName: seg.name,
+          existingSeg: seg,
+        });
+        if (!refined) throw new Error(`Could not lock pixels for "${seg.name}".`);
+        commitProjectUpdate(
+          (p) => ({
+            ...p,
+            segments: p.segments.map((s) => (s.id === refined.id ? refined : s)),
+          }),
+          `SoM zoomed mask ${seg.name}`,
+          'manual',
+          proj.id
+        );
+        addLog(
+          'som_target_mask',
+          'manual',
+          { target: seg.name, vertices: refined.polygon?.length ?? 0 },
+          'ok',
+          `SoM Oracle 3× zoomed "${seg.name}" (${refined.polygon?.length ?? 0} vertices).`
+        );
+        showNotice(`SoM Oracle 3× re-masked "${seg.name}".`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'SoM re-mask failed.';
+        addLog('som_target_mask', 'manual', { target: seg.name }, 'error', msg);
+        showNotice(`SoM re-mask failed: ${msg}`);
+      } finally {
+        setIsSamLoading(false);
+        setSamStatus(null);
+      }
+    },
+    [
+      activeProject,
+      addLog,
+      commitProjectUpdate,
+      handlePrecisionMaskSegment,
+      handleRunPixelFlow,
+      runSomTargetMask,
+      segmentEngine,
+      showNotice,
+      visibleSegments,
+    ]
+  );
+
+  const handleMaskWholePerson = useCallback(async () => {
+    const proj = projectsRef.current.find((p) => p.id === activeProjectIdRef.current) ?? activeProject;
+    if (!proj.currentImageDataUrl || isSamLoading) {
+      showNotice('Open or generate an image first before masking the whole person.');
+      return;
+    }
+    const existingPerson = visibleSegments.find(
+      (s) => !s.isGroup && /^(person|whole person|human|subject|model|full body)$/i.test(s.name.trim())
+    );
+    const personId = existingPerson?.id ?? `seg_person_${Date.now()}`;
+    const fullPersonDesc =
+      'entire person from top of head and hair down to shoes (including face, ears, neck, jacket, sleeves, hands, watch, trousers, and both shoes)';
+    setIsSamLoading(true);
+    setSamStatus('AI Matte masking whole person (head to shoes)...');
+    try {
+      const img = await loadImageElement(proj.currentImageDataUrl);
+      const srcW = img.naturalWidth || img.width;
+      const srcH = img.naturalHeight || img.height;
+      const ratio = srcW / Math.max(1, srcH);
+      const aspect =
+        ratio > 1.55 ? '16:9' : ratio > 1.2 ? '4:3' : ratio > 0.85 ? '1:1' : ratio > 0.65 ? '3:4' : '9:16';
+      const sourceDataUrl = await downscaleToDataUrl(proj.currentImageDataUrl, 1024);
+
+      let best: {
+        score: number;
+        passed: boolean;
+        polygon: NormalizedPoint[];
+        bbox: { x: number; y: number; w: number; h: number };
+        maskDataUrl?: string;
+        binary: Uint8Array;
+        w: number;
+        h: number;
+        pass: number;
+      } | null = null;
+      let lastOverlayUrl = '';
+      let correctionNote = '';
+      const passLogs: string[] = [];
+
+      for (let pass = 1; pass <= 2; pass++) {
+        setSamStatus(`Whole person matte pass ${pass}/2...`);
+        const res = await fetch('/api/studio/segment-matte', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            imageDataUrl: sourceDataUrl,
+            overlayDataUrl: pass > 1 ? lastOverlayUrl : undefined,
+            targetName: fullPersonDesc,
+            aspectRatio: aspect,
+            correctionNote: pass > 1 ? correctionNote : undefined,
+            pass,
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          matteDataUrl?: string;
+          polarity?: 'white_on_black' | 'green_on_black';
+          error?: string;
+        };
+        if (!res.ok || !data.matteDataUrl) {
+          if (!best) throw new Error(data.error ?? 'Whole person matte failed.');
+          break;
+        }
+        const matteImg = await loadImageElement(data.matteDataUrl);
+        const scale = Math.min(1, 512 / Math.max(matteImg.naturalWidth, matteImg.naturalHeight));
+        const mw = Math.max(32, Math.round(matteImg.naturalWidth * scale));
+        const mh = Math.max(32, Math.round(matteImg.naturalHeight * scale));
+        const cvs = document.createElement('canvas');
+        cvs.width = mw;
+        cvs.height = mh;
+        const ctx = cvs.getContext('2d');
+        if (!ctx) throw new Error('Canvas unavailable.');
+        ctx.drawImage(matteImg, 0, 0, mw, mh);
+        const rgba = ctx.getImageData(0, 0, mw, mh).data;
+        const parsed = extractMaskFromBinaryMatte({
+          rgba,
+          width: mw,
+          height: mh,
+          polarity: data.polarity ?? 'auto',
+          emitDataUrl: true,
+        });
+        if (parsed.fgCount < 40 || parsed.polygon.length < 4) {
+          passLogs.push(`P${pass}: empty matte`);
+          continue;
+        }
+        const overlayPreview = renderMaskOverlayPreviewDataUrl(img, parsed.binary, mw, mh, 896);
+        lastOverlayUrl = overlayPreview;
+
+        setSamStatus(`Decision 2 verifying whole person pass ${pass}/2...`);
+        let score = 70;
+        let passed = false;
+        let note = 'Decision 2 skipped';
+        try {
+          const vRes = await fetch('/api/studio/decide', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              mode: 'mask_verify',
+              originalImageUrl: sourceDataUrl,
+              overlayImageUrl: overlayPreview,
+              targetName: fullPersonDesc,
+            }),
+          });
+          const vData = (await vRes.json().catch(() => ({}))) as {
+            maskVerdict?: { passed: boolean; score: number; issue: string; correctionNote: string };
+          };
+          if (vRes.ok && vData.maskVerdict) {
+            score = vData.maskVerdict.score;
+            passed = vData.maskVerdict.passed;
+            note = `${score}/100${passed ? ' PASS' : ` (${vData.maskVerdict.issue})`}`;
+            correctionNote = vData.maskVerdict.correctionNote;
+          }
+        } catch {
+          // Non-blocking
+        }
+        passLogs.push(`P${pass}: ${note}`);
+        if (!best || score >= best.score) {
+          best = {
+            score,
+            passed,
+            polygon: parsed.polygon,
+            bbox: parsed.bbox,
+            maskDataUrl: parsed.maskDataUrl,
+            binary: parsed.binary,
+            w: mw,
+            h: mh,
+            pass,
+          };
+        }
+        if (passed) break;
+      }
+
+      if (!best) throw new Error('Whole person mask returned empty.');
+      const personThumb = best.maskDataUrl
+        ? await extractSegmentThumbnailFromMask(img, best.maskDataUrl, best.bbox, 84)
+        : extractSegmentThumbnail(img, best.bbox, 84, best.polygon);
+
+      // Compute clean inverse background directly = full image - whole person (keeps head/hands/watch/shoes!)
+      const invBin = buildInverseBackgroundBinary([best.binary], best.w, best.h);
+      const invBounds = computeMaskBounds(invBin, best.w, best.h);
+      const invMaskUrl = buildBinaryMaskDataUrl(invBin, best.w, best.h);
+      const invPoly = traceSharpMaskContour(invBin, best.w, best.h, 220, 0.0024);
+      const bgThumb = invMaskUrl
+        ? await extractSegmentThumbnailFromMask(img, invMaskUrl, invBounds.bbox, 84)
+        : undefined;
+
+      segmentEpochRef.current[proj.id] = (segmentEpochRef.current[proj.id] ?? 0) + 1;
+      commitProjectUpdate(
+        (p) => {
+          const personSeg: StudioSegment = {
+            id: personId,
+            name: 'person',
+            category: 'subject',
+            bbox: best.bbox,
+            polygon: best.polygon,
+            maskDataUrl: best.maskDataUrl,
+            contourStyle: 'sharp',
+            maskEngine: 'fal-matte',
+            protected: true,
+            locked: false,
+            visible: true,
+            selected: true,
+            confidence: Math.max(0.5, best.score / 100),
+            thumbnailDataUrl: personThumb,
+            ownerProjectId: proj.id,
+            imageVersionId: proj.imageVersionId,
+          };
+          const bgSeg: StudioSegment = {
+            id: 'seg_bg_inverse',
+            name: 'background',
+            category: 'background',
+            bbox: invBounds.bbox,
+            polygon: invPoly,
+            maskDataUrl: invMaskUrl,
+            contourStyle: 'sharp',
+            maskEngine: 'fal-matte',
+            protected: false,
+            locked: false,
+            visible: true,
+            selected: false,
+            confidence: 0.96,
+            thumbnailDataUrl: bgThumb,
+            ownerProjectId: proj.id,
+            imageVersionId: proj.imageVersionId,
+          };
+          const otherFg = p.segments.filter(
+            (s) => s.category !== 'background' && s.id !== personId
+          );
+          return { ...p, segments: [personSeg, ...otherFg, bgSeg] };
+        },
+        `Whole person mask (${best.score}/100)`,
+        'segment_gen',
+        proj.id
+      );
+      setSelectedSegmentIds([personId]);
+      addLog(
+        'whole_person_mask',
+        'segment_gen',
+        { bestScore: best.score, log: passLogs },
+        'ok',
+        `Masked whole person + inverse background [${passLogs.join(' → ')}].`
+      );
+      showNotice(`Whole person masked (${passLogs.join(' → ')}) + clean inverse background.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Whole person mask failed.';
+      addLog('whole_person_mask', 'segment_gen', {}, 'error', msg);
+      showNotice(`Whole person mask error: ${msg}`);
+    } finally {
+      setIsSamLoading(false);
+      setSamStatus(null);
+    }
+  }, [activeProject, addLog, commitProjectUpdate, isSamLoading, showNotice, visibleSegments]);
 
   const handleRunPrecisionMask = useCallback(() => {
-    if (segmentEngine === 'slimsam') {
-      void handleRunNeuralSam();
+    if (segmentEngine === 'decision-som') {
+      void handleRunDecisionSom();
       return;
     }
     if (segmentEngine === 'pixel-flow') {
@@ -1878,7 +2872,7 @@ export default function DodoStudio() {
     }
   }, [
     handlePrecisionMaskSegment,
-    handleRunNeuralSam,
+    handleRunDecisionSom,
     handleRunPixelFlow,
     segmentEngine,
     selectedSegmentIds,
@@ -1892,53 +2886,28 @@ export default function DodoStudio() {
       if (!proj.currentImageDataUrl) return;
       const img = await loadImageElement(proj.currentImageDataUrl);
 
-      // When using SAM Point tool, run real in-browser SlimSAM neural click-masking first!
+      // When using SoM Point tool (S), run idea.md SLIC Superpixels + Decision 2 click oracle!
       if (activeTool === 'sam-point') {
         setIsSamLoading(true);
-        setSamStatus('Loading SlimSAM...');
+        setSamStatus('Running SoM point oracle...');
         try {
-          const srcUrl = await downscaleToDataUrl(proj.currentImageDataUrl, 960);
-          const neuralHit = await segmentWithBrowserSamPrompt({
-            imageDataUrl: srcUrl,
-            positivePoints: [pt],
-            onProgress: (info) =>
-              setSamStatus(
-                typeof info.progress === 'number' ? `${info.status} ${info.progress}%` : info.status
-              ),
-          });
-          if (neuralHit && neuralHit.polygon.length >= 4) {
-            const segId = `seg_sam_${Date.now()}`;
-            const seg: StudioSegment = {
-              id: segId,
-              name: `SAM mask ${proj.segments.filter((s) => s.isCustomLasso).length + 1}`,
-              category: 'object',
-              bbox: neuralHit.bbox,
-              polygon: neuralHit.polygon,
-              protected: false,
-              locked: false,
-              visible: true,
-              selected: true,
-              confidence: neuralHit.score,
-              thumbnailDataUrl: extractSegmentThumbnail(img, neuralHit.bbox, 84, neuralHit.polygon),
-              ownerProjectId: proj.id,
-              imageVersionId: proj.imageVersionId,
-              isCustomLasso: true,
-            };
+          const seg = await runSomTargetMask({ img, proj, seedPoint: pt });
+          if (seg) {
             commitProjectUpdate(
               (p) => ({ ...p, segments: [seg, ...p.segments] }),
-              `SAM mask (${neuralHit.device})`,
+              `SoM point mask`,
               'manual'
             );
-            setSelectedSegmentIds([segId]);
+            setSelectedSegmentIds([seg.id]);
             setActiveTool('select');
             setGenerationMode('image_edit');
-            addLog('sam_point_mask', 'manual', { device: neuralHit.device, score: neuralHit.score }, 'ok', `Created neural SAM mask (${Math.round(neuralHit.score * 100)}% IoU).`);
-            showNotice(`SlimSAM (${neuralHit.device.toUpperCase()}) masked "${seg.name}".`);
+            addLog('som_point_mask', 'manual', { vertices: seg.polygon?.length ?? 0 }, 'ok', `Created SoM Oracle mask (${seg.polygon?.length ?? 0} vertices).`);
+            showNotice(`SoM Oracle masked "${seg.name}".`);
             return;
           }
         } catch (err) {
-          addLog('sam_point_mask', 'manual', {}, 'error', err instanceof Error ? err.message : 'SAM unavailable');
-          showNotice('SlimSAM unavailable; using color flood-fill fallback.');
+          addLog('som_point_mask', 'manual', {}, 'error', err instanceof Error ? err.message : 'SoM unavailable');
+          showNotice('SoM Oracle unavailable; using color flood-fill fallback.');
         } finally {
           setIsSamLoading(false);
           setSamStatus(null);
@@ -1977,7 +2946,7 @@ export default function DodoStudio() {
       setGenerationMode('image_edit');
       showNotice(`Selected "${seg.name}". Edit or auto-fill directly.`);
     },
-    [activeProject, activeTool, addLog, commitProjectUpdate, showNotice, wandTolerance]
+    [activeProject, activeTool, addLog, commitProjectUpdate, runSomTargetMask, showNotice, wandTolerance]
   );
 
   const runWorldShotAudit = useCallback(
@@ -2030,13 +2999,57 @@ export default function DodoStudio() {
   );
 
   const handleBuildWorldModel = useCallback(
-    async (userPrompt: string) => {
+    async (userPrompt: string, sessionId: string, assistantMsgId: string) => {
       const proj = projectsRef.current.find((p) => p.id === activeProjectIdRef.current) ?? activeProject;
-      if (!proj.currentImageDataUrl || isBuildingWorld) return;
+      const patchMsg = (updater: (m: StudioChatMessage) => StudioChatMessage) => {
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === sessionId
+              ? {
+                  ...s,
+                  updatedAt: Date.now(),
+                  messages: s.messages.map((m) => (m.id === assistantMsgId ? updater(m) : m)),
+                }
+              : s
+          )
+        );
+      };
+
+      if (!proj.currentImageDataUrl) {
+        patchMsg((m) => ({
+          ...m,
+          isStreaming: false,
+          finishedAt: Date.now(),
+          activeStepLabel: undefined,
+          text: 'Open or generate a scene image first so `/world` can anchor the environment and characters.',
+          agentTrace: [
+            { agent: 'World Model', status: 'error', summary: 'No canvas image loaded to anchor world.' },
+          ],
+        }));
+        return;
+      }
+      if (isBuildingWorld) {
+        patchMsg((m) => ({
+          ...m,
+          isStreaming: false,
+          finishedAt: Date.now(),
+          activeStepLabel: undefined,
+          text: 'A World Model build is already running. Wait for it to finish before starting another.',
+        }));
+        return;
+      }
+
       setIsBuildingWorld(true);
-      setWorldError(null);
-      setRightTab('world');
-      setWorldStatus('1/4 Reasoning full world...');
+      setIsChatRunning(true);
+      setRunningLabel('1/4 Reasoning full world...');
+      patchMsg((m) => ({
+        ...m,
+        activeStepLabel: '1/4 Reasoning full world...',
+        agentTrace: [
+          { agent: 'World Model', status: 'running', summary: 'Planning world architecture and entity lock' },
+        ],
+      }));
+
       try {
         const sourceSnap = await downscaleToDataUrl(proj.currentImageDataUrl, 960);
 
@@ -2080,9 +3093,14 @@ export default function DodoStudio() {
           };
         }
         setWorldModel(currentWorld);
+        patchMsg((m) => ({
+          ...m,
+          worldModel: currentWorld,
+          activeStepLabel: '2/4 Generating master world anchor...',
+        }));
 
         // Phase 2: Generate Wide Master Establishing World Shot anchored to original canvas + Singleton Audit
-        setWorldStatus('2/4 Generating master world anchor...');
+        setRunningLabel('2/4 Generating master world anchor...');
         const baseEstPrompt = `${currentWorld.establishingPrompt}. Preserve exact characters, hair, faces, outfits, and art style from reference: ${currentWorld.entities.map((e) => `${e.name} (${e.identityNotes})`).join('; ')}. Lighting lock: ${currentWorld.lightingLock}.${singletonRule ? ` ${singletonRule}` : ''}`;
         let masterUrl = sourceSnap;
         for (let estPass = 1; estPass <= 2; estPass++) {
@@ -2108,7 +3126,8 @@ export default function DodoStudio() {
           if (!estRes.ok || !estData.imageUrl) break;
           masterUrl = estData.imageUrl;
           // Audit master world anchor for entity singularity so duplicates never propagate into parallel shots
-          setWorldStatus('2/4 Decision 2 verifying master anchor...');
+          setRunningLabel('2/4 Decision 2 verifying master anchor...');
+          patchMsg((m) => ({ ...m, activeStepLabel: '2/4 Decision 2 verifying master anchor...' }));
           const anchorAudit = await runWorldShotAudit(
             currentWorld,
             sourceSnap,
@@ -2123,7 +3142,8 @@ export default function DodoStudio() {
             allowDup
           );
           if (!anchorAudit?.duplicateDetected || estPass === 2) break;
-          setWorldStatus('2/4 Duplicate caught in anchor, regenerating...');
+          setRunningLabel('2/4 Duplicate caught in anchor, regenerating...');
+          patchMsg((m) => ({ ...m, activeStepLabel: '2/4 Duplicate caught in anchor, regenerating...' }));
         }
         const masterSnap = masterUrl.startsWith('data:image/') ? await downscaleToDataUrl(masterUrl, 768) : masterUrl;
         currentWorld = {
@@ -2132,9 +3152,40 @@ export default function DodoStudio() {
           cameraShots: currentWorld.cameraShots.map((s) => ({ ...s, status: 'generating' })),
         };
         setWorldModel(currentWorld);
+        patchMsg((m) => ({
+          ...m,
+          worldModel: currentWorld,
+          activeStepLabel: `3/4 Rendering ${currentWorld.cameraShots.length} camera POVs in parallel...`,
+        }));
 
         // Phase 3 + 4 + 5: Parallel Multi-Swarm Shot Generation + Decision 2 Context/Singularity Re-Verify Loop
-        setWorldStatus(`3/4 Rendering ${currentWorld.cameraShots.length} camera POVs in parallel...`);
+        setRunningLabel(`3/4 Rendering ${currentWorld.cameraShots.length} camera POVs in parallel...`);
+        const syncShotPatch = (shotId: string, shotPatch: Partial<WorldModelShot>) => {
+          setWorldModel((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  cameraShots: prev.cameraShots.map((cs) =>
+                    cs.id === shotId ? { ...cs, ...shotPatch } : cs
+                  ),
+                }
+              : prev
+          );
+          patchMsg((m) =>
+            m.worldModel
+              ? {
+                  ...m,
+                  worldModel: {
+                    ...m.worldModel,
+                    cameraShots: m.worldModel.cameraShots.map((cs) =>
+                      cs.id === shotId ? { ...cs, ...shotPatch } : cs
+                    ),
+                  },
+                }
+              : m
+          );
+        };
+
         const updatedShots = await Promise.all(
           currentWorld.cameraShots.map(async (shot) => {
             let bestImg = '';
@@ -2143,18 +3194,11 @@ export default function DodoStudio() {
             let activePrompt = `${shot.prompt}. World architecture: ${currentWorld.architecture}. Keep character identities exact: ${currentWorld.entities.map((e) => `${e.name}: ${e.identityNotes}`).join('; ')}. Lighting: ${currentWorld.lightingLock}.${singletonRule ? ` ${singletonRule}` : ''}`;
 
             for (let pass = 1; pass <= 3; pass++) {
-              setWorldModel((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      cameraShots: prev.cameraShots.map((cs) =>
-                        cs.id === shot.id
-                          ? { ...cs, status: pass === 1 ? 'generating' : 'refining', refinementPasses: pass, auditLog: [...auditLog] }
-                          : cs
-                      ),
-                    }
-                  : prev
-              );
+              syncShotPatch(shot.id, {
+                status: pass === 1 ? 'generating' : 'refining',
+                refinementPasses: pass,
+                auditLog: [...auditLog],
+              });
 
               const genRes = await fetch('/api/studio/generate', {
                 method: 'POST',
@@ -2179,16 +3223,7 @@ export default function DodoStudio() {
               const candidateImg = genData.imageUrl;
               if (!bestImg) bestImg = candidateImg;
 
-              setWorldModel((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      cameraShots: prev.cameraShots.map((cs) =>
-                        cs.id === shot.id ? { ...cs, status: 'reviewing', imageUrl: candidateImg } : cs
-                      ),
-                    }
-                  : prev
-              );
+              syncShotPatch(shot.id, { status: 'reviewing', imageUrl: candidateImg });
 
               const candSnap = candidateImg.startsWith('data:image/') ? await downscaleToDataUrl(candidateImg, 768) : candidateImg;
               const verdict = await runWorldShotAudit(currentWorld, masterSnap, shot, candSnap, allowDup);
@@ -2237,11 +3272,27 @@ export default function DodoStudio() {
           })
         );
 
-        setWorldModel({
+        const finalWorld: WorldModelState = {
           ...currentWorld,
           cameraShots: updatedShots,
           updatedAt: Date.now(),
-        });
+        };
+        setWorldModel(finalWorld);
+        patchMsg((m) => ({
+          ...m,
+          isStreaming: false,
+          finishedAt: Date.now(),
+          activeStepLabel: undefined,
+          worldModel: finalWorld,
+          text: `Built **${finalWorld.settingName}** with ${updatedShots.length} parallel camera ${updatedShots.length === 1 ? 'POV' : 'POVs'} audited by Decision 2.`,
+          agentTrace: [
+            {
+              agent: 'World Model',
+              status: 'done',
+              summary: `${updatedShots.length} camera POVs rendered & audited`,
+            },
+          ],
+        }));
         addLog(
           'world_model_swarm',
           'full_gen',
@@ -2252,43 +3303,83 @@ export default function DodoStudio() {
         showNotice(`World Model ready: ${updatedShots.length} camera POVs audited by Decision 2.`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'World model failed.';
-        setWorldError(msg);
+        patchMsg((m) => ({
+          ...m,
+          isStreaming: false,
+          finishedAt: Date.now(),
+          activeStepLabel: undefined,
+          error: msg,
+          agentTrace: [{ agent: 'World Model', status: 'error', summary: msg }],
+        }));
         addLog('world_model_swarm', 'full_gen', {}, 'error', msg);
         showNotice(msg);
       } finally {
         setIsBuildingWorld(false);
-        setWorldStatus(null);
+        setIsChatRunning(false);
+        setRunningLabel(null);
       }
     },
     [activeProject, addLog, isBuildingWorld, runWorldShotAudit, showNotice]
   );
 
   const handleRefineWorldShot = useCallback(
-    async (shotId: string) => {
-      if (!worldModel || !worldModel.establishingShotUrl || isBuildingWorld) return;
-      const shot = worldModel.cameraShots.find((s) => s.id === shotId);
+    async (shotId: string, worldId?: string) => {
+      if (isBuildingWorld) return;
+      const msgWorld = worldId
+        ? sessions
+            .flatMap((s) => s.messages)
+            .find((m) => m.worldModel?.id === worldId)?.worldModel
+        : undefined;
+      const targetWorld = msgWorld ?? worldModel;
+      if (!targetWorld || !targetWorld.establishingShotUrl) return;
+      const shot = targetWorld.cameraShots.find((s) => s.id === shotId);
       const proj = projectsRef.current.find((p) => p.id === activeProjectIdRef.current) ?? activeProject;
       if (!shot || !proj.currentImageDataUrl) return;
-      setIsBuildingWorld(true);
-      setWorldStatus(`Refining "${shot.label}"...`);
-      try {
-        const sourceSnap = proj.currentImageDataUrl.startsWith('data:image/')
-          ? await downscaleToDataUrl(proj.currentImageDataUrl, 768)
-          : proj.currentImageDataUrl;
-        const masterSnap = worldModel.establishingShotUrl.startsWith('data:image/')
-          ? await downscaleToDataUrl(worldModel.establishingShotUrl, 768)
-          : worldModel.establishingShotUrl;
+
+      const syncWorldShot = (shotPatch: Partial<WorldModelShot>) => {
         setWorldModel((prev) =>
-          prev
+          prev && prev.id === targetWorld.id
             ? {
                 ...prev,
                 cameraShots: prev.cameraShots.map((cs) =>
-                  cs.id === shotId ? { ...cs, status: 'refining' } : cs
+                  cs.id === shotId ? { ...cs, ...shotPatch } : cs
                 ),
               }
             : prev
         );
-        const lockedCharNames = worldModel.entities
+        setSessions((prev) =>
+          prev.map((s) => ({
+            ...s,
+            messages: s.messages.map((m) =>
+              m.worldModel?.id === targetWorld.id
+                ? {
+                    ...m,
+                    worldModel: {
+                      ...m.worldModel,
+                      cameraShots: m.worldModel.cameraShots.map((cs) =>
+                        cs.id === shotId ? { ...cs, ...shotPatch } : cs
+                      ),
+                    },
+                  }
+                : m
+            ),
+          }))
+        );
+      };
+
+      setIsBuildingWorld(true);
+      setIsChatRunning(true);
+      setRunningLabel(`Refining "${shot.label}"...`);
+      try {
+        const sourceSnap = proj.currentImageDataUrl.startsWith('data:image/')
+          ? await downscaleToDataUrl(proj.currentImageDataUrl, 768)
+          : proj.currentImageDataUrl;
+        const masterSnap = targetWorld.establishingShotUrl.startsWith('data:image/')
+          ? await downscaleToDataUrl(targetWorld.establishingShotUrl, 768)
+          : targetWorld.establishingShotUrl;
+        syncWorldShot({ status: 'refining' });
+
+        const lockedCharNames = targetWorld.entities
           .filter((e) => e.role === 'character')
           .map((e) => e.name);
         const singletonRule = buildSingletonExclusionInstruction(lockedCharNames, {
@@ -2297,7 +3388,7 @@ export default function DodoStudio() {
         const refinePrompt =
           shot.duplicateDetected || shot.weakestEntity === 'duplicate_entity'
             ? `${shot.prompt}. CRITICAL DUPLICATE FIX: remove ALL duplicate or cloned copies of ${lockedCharNames.join(', ')} from the audience/crowd/background. Each combatant appears EXACTLY ONCE in the arena; spectators must be distinct characters. ${singletonRule}`
-            : `${shot.prompt}. REFINEMENT PASS: strictly fix ${shot.weakestEntity?.replace(/_/g, ' ') || 'character faces and POV framing'}. Keep exact world geometry (${worldModel.architecture}), exact entity identities (${worldModel.entities.map((e) => `${e.name}: ${e.identityNotes}`).join('; ')}), and exact camera placement (${shot.cameraPlacement}). ${singletonRule}`;
+            : `${shot.prompt}. REFINEMENT PASS: strictly fix ${shot.weakestEntity?.replace(/_/g, ' ') || 'character faces and POV framing'}. Keep exact world geometry (${targetWorld.architecture}), exact entity identities (${targetWorld.entities.map((e) => `${e.name}: ${e.identityNotes}`).join('; ')}), and exact camera placement (${shot.cameraPlacement}). ${singletonRule}`;
         const genRes = await fetch('/api/studio/generate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -2318,47 +3409,37 @@ export default function DodoStudio() {
         const candSnap = genData.imageUrl.startsWith('data:image/')
           ? await downscaleToDataUrl(genData.imageUrl, 768)
           : genData.imageUrl;
-        const verdict = await runWorldShotAudit(worldModel, masterSnap, shot, candSnap);
-        setWorldModel((prev) =>
-          prev
-            ? {
-                ...prev,
-                cameraShots: prev.cameraShots.map((cs) =>
-                  cs.id === shotId
-                    ? {
-                        ...cs,
-                        imageUrl: genData.imageUrl,
-                        status: 'done',
-                        score: verdict?.score,
-                        worldMatchProb: verdict?.worldMatchProb,
-                        identityMatchProb: verdict?.identityMatchProb,
-                        povMatchProb: verdict?.povMatchProb,
-                        singularityProb: verdict?.singularityProb,
-                        audienceSepProb: verdict?.audienceSepProb,
-                        duplicateDetected: verdict?.duplicateDetected,
-                        weakestEntity: verdict?.weakestEntity,
-                        contractPassed: verdict?.contractPassed,
-                        reviewNote: verdict?.reviewNote,
-                        auditLog: [
-                          ...(cs.auditLog ?? []),
-                          `Manual refine: ${verdict?.score ?? '?'}/100 · ${verdict?.reviewNote ?? 'done'}`,
-                        ],
-                        refinementPasses: (cs.refinementPasses ?? 1) + 1,
-                      }
-                    : cs
-                ),
-              }
-            : prev
-        );
+        const verdict = await runWorldShotAudit(targetWorld, masterSnap, shot, candSnap);
+        syncWorldShot({
+          imageUrl: genData.imageUrl,
+          status: 'done',
+          score: verdict?.score,
+          worldMatchProb: verdict?.worldMatchProb,
+          identityMatchProb: verdict?.identityMatchProb,
+          povMatchProb: verdict?.povMatchProb,
+          singularityProb: verdict?.singularityProb,
+          audienceSepProb: verdict?.audienceSepProb,
+          duplicateDetected: verdict?.duplicateDetected,
+          weakestEntity: verdict?.weakestEntity,
+          contractPassed: verdict?.contractPassed,
+          reviewNote: verdict?.reviewNote,
+          auditLog: [
+            ...(shot.auditLog ?? []),
+            `Manual refine: ${verdict?.score ?? '?'}/100 · ${verdict?.reviewNote ?? 'done'}`,
+          ],
+          refinementPasses: (shot.refinementPasses ?? 1) + 1,
+        });
         showNotice(`Refined "${shot.label}" (${verdict?.score ?? '?'}/100).`);
       } catch (err) {
+        syncWorldShot({ status: 'done' });
         showNotice(err instanceof Error ? err.message : 'Shot refinement failed.');
       } finally {
         setIsBuildingWorld(false);
-        setWorldStatus(null);
+        setIsChatRunning(false);
+        setRunningLabel(null);
       }
     },
-    [activeProject, isBuildingWorld, runWorldShotAudit, showNotice, worldModel]
+    [activeProject, isBuildingWorld, runWorldShotAudit, sessions, showNotice, worldModel]
   );
 
   const handlePlaceTextLayer = useCallback(
@@ -3091,6 +4172,11 @@ export default function DodoStudio() {
     referenceUrls: string[];
     signal: AbortSignal;
     targetSegment?: StudioSegment | null;
+    maxPasses?: number;
+    anchorImageUrl?: string;
+    priorAttempts?: RetryAttemptMemory[];
+    startingPass?: number;
+    userFeedbackNote?: string;
   }) => {
     const {
       sessionId,
@@ -3102,16 +4188,24 @@ export default function DodoStudio() {
       referenceUrls,
       signal,
       targetSegment,
+      maxPasses = 1,
+      anchorImageUrl,
+      priorAttempts = [],
+      startingPass = 1,
+      userFeedbackNote,
     } = params;
     const lockedGoal = goalPrompt?.trim() || prompt;
-    const maxIterations = 3;
+    const maxIterations = Math.max(1, Math.min(3, maxPasses));
     const baselineProj =
       projectsRef.current.find((p) => p.id === activeProjectIdRef.current) ?? activeProject;
-    const baselineImageUrl = baselineProj.currentImageDataUrl;
+    const baselineImageUrl = anchorImageUrl || baselineProj.currentImageDataUrl;
     let currentPrompt = prompt;
     let activeModel: TextToImageModelId | ImageEditModelId = model;
     const attemptedModels: string[] = [model];
     let acceptedImageUrl: string | null = null;
+    let previousBestImageUrl: string | null = anchorImageUrl || null;
+    let previousBestScore = -1;
+    const attemptHistory: RetryAttemptMemory[] = [...priorAttempts];
     let lastReview: ReviewDecisionResult | null = null;
     let lastHealedSkillName: string | undefined;
 
@@ -3133,22 +4227,140 @@ export default function DodoStudio() {
       useInPlaceCrop && targetSegment
         ? await cropSegmentRegionForEdit(baselineImageUrl, targetSegment, 0.04)
         : null;
+    const hierarchyCtx =
+      useInPlaceCrop && targetSegment
+        ? buildHierarchyAwareSegmentEditPrompt({
+            userPrompt: lockedGoal,
+            targetSegment,
+            allSegments: visibleSegments,
+          })
+        : null;
+    const fullSceneContextSnap =
+      useInPlaceCrop && baselineImageUrl
+        ? await downscaleToDataUrl(baselineImageUrl, 960).catch(() => '')
+        : '';
+
+    // Pre-edit Visual Reasoning Loop: compare [FULL clean scene, HIGHLIGHTED selection overlay]
+    // against the user's request BEFORE sending any image-edit generation call!
+    let effectiveCropCtx = cropCtx;
+    let effectiveUseInPlaceCrop = useInPlaceCrop;
+    let selectionGuardNote = '';
+    if (useInPlaceCrop && targetSegment && fullSceneContextSnap && baselineImageUrl) {
+      try {
+        upsertAgentTrace(
+          sessionId,
+          assistantMsgId,
+          'Planner',
+          'running',
+          `Auditing "${targetSegment.name}" mask vs full picture…`
+        );
+        const baseImg = await loadImageElement(baselineImageUrl);
+        const bw = baseImg.naturalHeight > baseImg.naturalWidth ? 256 : 340;
+        const bh = Math.max(
+          48,
+          Math.round((bw * baseImg.naturalHeight) / Math.max(1, baseImg.naturalWidth))
+        );
+        const maskCvs = document.createElement('canvas');
+        maskCvs.width = bw;
+        maskCvs.height = bh;
+        const mctx = maskCvs.getContext('2d');
+        if (mctx) {
+          if (targetSegment.maskDataUrl) {
+            const mi = await loadImageElement(targetSegment.maskDataUrl);
+            mctx.drawImage(mi, 0, 0, bw, bh);
+          } else if (targetSegment.polygon && targetSegment.polygon.length >= 3) {
+            mctx.fillStyle = '#FFFFFF';
+            mctx.beginPath();
+            targetSegment.polygon.forEach((pt, idx) => {
+              const px = pt.x * bw;
+              const py = pt.y * bh;
+              if (idx === 0) mctx.moveTo(px, py);
+              else mctx.lineTo(px, py);
+            });
+            mctx.closePath();
+            mctx.fill();
+          }
+          const md = mctx.getImageData(0, 0, bw, bh).data;
+          const bin = new Uint8Array(bw * bh);
+          for (let i = 0; i < bw * bh; i++) {
+            if (md[i * 4 + 3] > 64 || md[i * 4] > 128) bin[i] = 1;
+          }
+          const overlayUrl = renderMaskOverlayPreviewDataUrl(baseImg, bin, bw, bh, 896);
+          if (overlayUrl) {
+            const sRes = await fetch('/api/studio/decide', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                mode: 'selection_reason',
+                originalImageUrl: fullSceneContextSnap,
+                overlayImageUrl: overlayUrl,
+                targetName: targetSegment.name,
+                targetCategory: targetSegment.category,
+                userPrompt: lockedGoal,
+                allSegmentNames: visibleSegments
+                  .filter((s) => !s.isGroup && s.id !== targetSegment.id)
+                  .map((s) => s.name),
+              }),
+              signal,
+            });
+            const sData = (await sRes.json().catch(() => ({}))) as {
+              selectionVerdict?: {
+                strategy: 'safe_in_place' | 'in_place_strict_guard' | 'full_scene_edit_guided';
+                reasoningSummary: string;
+                guardInstruction: string;
+              };
+            };
+            if (sRes.ok && sData.selectionVerdict) {
+              const sv = sData.selectionVerdict;
+              selectionGuardNote = sv.guardInstruction ?? '';
+              appendThoughtLine(`Selection reasoning: ${sv.reasoningSummary}`);
+              upsertAgentTrace(
+                sessionId,
+                assistantMsgId,
+                'Planner',
+                'done',
+                sv.reasoningSummary
+              );
+              if (sv.strategy === 'full_scene_edit_guided') {
+                // Switch off blind crop-mask composite when mask spills onto wrong objects or misses key parts!
+                effectiveCropCtx = null;
+                effectiveUseInPlaceCrop = false;
+              }
+            }
+          }
+        }
+      } catch {
+        // Non-blocking fallback keeps static hierarchy guard intact
+      }
+    }
+
+    if (hierarchyCtx) {
+      currentPrompt = [hierarchyCtx.enrichedPrompt, selectionGuardNote]
+        .filter(Boolean)
+        .join('\n');
+    }
 
     setIsBusy(true);
     try {
       for (let iteration = 1; iteration <= maxIterations; iteration++) {
         if (signal.aborted) return;
 
+        const passNum = startingPass + iteration - 1;
         const shortModel = activeModel.split('/').pop() ?? activeModel;
+        const useAnchoredEdit =
+          mode === 'image_edit' || Boolean(previousBestImageUrl);
+        const effectiveMode: 'text_to_image' | 'image_edit' = useAnchoredEdit
+          ? 'image_edit'
+          : 'text_to_image';
         const stepLabel =
           useInPlaceCrop && targetSegment
-            ? `Editing "${targetSegment.name}" · pass ${iteration}/${maxIterations}`
-            : `Generating · pass ${iteration}/${maxIterations} (${shortModel})`;
+            ? `Editing "${targetSegment.name}" · pass ${passNum}`
+            : `Generating · pass ${passNum} (${shortModel})`;
         setRunningLabel(stepLabel);
         updateChatMessage(sessionId, assistantMsgId, (m) => ({
           ...m,
-          currentRound: iteration,
-          maxRounds: maxIterations,
+          currentRound: passNum,
+          maxRounds: startingPass + maxIterations - 1,
           activeStepLabel: stepLabel,
         }));
         upsertAgentTrace(
@@ -3157,21 +4369,22 @@ export default function DodoStudio() {
           'Editor',
           'running',
           useInPlaceCrop && targetSegment
-            ? `Cropped edit on "${targetSegment.name}" (pass ${iteration}/${maxIterations})`
-            : `Pass ${iteration}/${maxIterations} via ${activeModel}`
+            ? `Cropped edit on "${targetSegment.name}" (pass ${passNum})`
+            : `Pass ${passNum} via ${activeModel}${previousBestImageUrl ? ' (anchored to previous image)' : ''}`
         );
 
         const payload: Record<string, unknown> = {
           prompt: currentPrompt,
           model: activeModel,
-          mode,
+          mode: effectiveMode,
           aspectRatio: baselineProj.aspectRatio,
           qualityPreset: baselineProj.qualityPreset,
           referenceImageUrls: referenceUrls,
         };
 
-        if (mode === 'image_edit') {
-          if (!baselineImageUrl) {
+        if (effectiveMode === 'image_edit') {
+          const anchorSource = previousBestImageUrl || baselineImageUrl;
+          if (!anchorSource) {
             updateChatMessage(sessionId, assistantMsgId, (m) => ({
               ...m,
               isStreaming: false,
@@ -3181,15 +4394,33 @@ export default function DodoStudio() {
             }));
             return;
           }
-          if (cropCtx) {
-            payload.sourceImageUrl = await downscaleToDataUrl(cropCtx.cropDataUrl, 1024);
+          if (effectiveCropCtx) {
+            payload.sourceImageUrl = await downscaleToDataUrl(effectiveCropCtx.cropDataUrl, 1024);
+            // Always supply the FULL picture alongside the cropped segment so the edit model
+            // understands the higher scene hierarchy (person, clothes, hands, cement wall, floor).
+            const refs = fullSceneContextSnap
+              ? [fullSceneContextSnap, ...referenceUrls]
+              : referenceUrls;
+            payload.referenceImageUrls = Array.from(new Set(refs)).slice(0, 4);
           } else {
-            payload.sourceImageUrl = await downscaleToDataUrl(baselineImageUrl, 1024);
+            const scaledAnchor = await downscaleToDataUrl(anchorSource, 1024);
+            payload.sourceImageUrl = scaledAnchor;
+            if (previousBestImageUrl) {
+              payload.referenceImageUrls = Array.from(
+                new Set([scaledAnchor, ...referenceUrls])
+              ).slice(0, 4);
+            }
           }
         }
 
         let genRes: Response;
-        let genData: { imageUrl?: string; error?: string; provider?: string } = {};
+        let genData: {
+          imageUrl?: string;
+          error?: string;
+          provider?: string;
+          model?: string;
+          fallbackUsed?: boolean;
+        } = {};
         try {
           genRes = await fetch('/api/studio/generate', {
             method: 'POST',
@@ -3201,6 +4432,8 @@ export default function DodoStudio() {
             imageUrl?: string;
             error?: string;
             provider?: string;
+            model?: string;
+            fallbackUsed?: boolean;
           };
         } catch (fetchErr) {
           if (signal.aborted) return;
@@ -3237,7 +4470,7 @@ export default function DodoStudio() {
             activeModel = fallbackModel;
             attemptedModels.push(fallbackModel);
             currentPrompt = buildGoalAnchoredRetryPrompt({
-              goalPrompt: lockedGoal,
+              goalPrompt: hierarchyCtx?.enrichedPrompt ?? lockedGoal,
               review: null,
               repairInstruction: `Previous model (${prevShort}) failed to return an image. Fulfill the exact request cleanly without deviating.`,
             });
@@ -3258,15 +4491,15 @@ export default function DodoStudio() {
             activeStepLabel: undefined,
             error:
               genData.error ??
-              `Configure FAL_KEY or FAI_API_KEY in Settings > Secrets for ${activeModel}.`,
+              `Configure FAL_KEY, FAI_API_KEY, or local Codex/AGY CLI for ${activeModel}.`,
           }));
           return;
         }
 
-        // Composite cropped segment edit back in-place with feathered polygon mask
+        // Composite cropped segment edit back in-place with feathered mask (skipped when reasoning loop switched to full-scene guided edit)
         const candidateUrl =
-          cropCtx && baselineImageUrl
-            ? await compositeEditedCropWithMask(baselineImageUrl, genData.imageUrl, cropCtx, 4)
+          effectiveCropCtx && baselineImageUrl
+            ? await compositeEditedCropWithMask(baselineImageUrl, genData.imageUrl, effectiveCropCtx, 4)
             : genData.imageUrl;
 
         // Save per-segment Git-like commit patch when editing a single segment in-place
@@ -3331,7 +4564,7 @@ export default function DodoStudio() {
                   })
                 : p.segments,
             layers:
-              p.layers.length === 0 || (mode === 'text_to_image' && iteration === 1 && !p.currentImageDataUrl)
+              p.layers.length === 0 || !effectiveCropCtx
                 ? [
                     {
                       id: baseLayerId,
@@ -3363,22 +4596,41 @@ export default function DodoStudio() {
                   ]
                 : p.layers,
           }),
-          useInPlaceCrop && targetSegment
+          useInPlaceCrop && effectiveUseInPlaceCrop && targetSegment
             ? `In-place edit: ${targetSegment.name}`
             : `${shortModel}: ${currentPrompt.slice(0, 20)}`,
           mode === 'text_to_image' ? 'full_gen' : 'segment_gen',
           baselineProj.id
         );
 
-        if (mode === 'text_to_image' && iteration === 1) {
+        // Turn off compare curtain so newly generated image is immediately visible on canvas
+        setCompareMode(false);
+        if (baselineProj.layers.length === 0 || !effectiveCropCtx) {
           setActiveLayerId(baseLayerId);
+        }
+        if (mode === 'text_to_image' && iteration === 1) {
           setGenerationMode('image_edit');
         }
 
+        const actualModel = genData.model || activeModel;
+        const actualShortModel = genData.fallbackUsed
+          ? `${actualModel} (fallback)`
+          : actualModel;
+
+        // Preserve EVERY pass inside generatedVersions so Pass 1 is NEVER overwritten by Pass 2/3!
+        const newVersion: ChatGeneratedVersion = {
+          pass: passNum,
+          imageUrl: candidateUrl,
+          model: actualShortModel,
+          prompt: currentPrompt,
+          userNote: userFeedbackNote,
+          timestamp: Date.now(),
+        };
         updateChatMessage(sessionId, assistantMsgId, (m) => ({
           ...m,
           generatedImageUrl: candidateUrl,
-          imageGenModel: activeModel,
+          generatedVersions: [...(m.generatedVersions ?? []), newVersion],
+          imageGenModel: actualShortModel,
           imageGenPrompt: currentPrompt,
         }));
         setSessions((prev) =>
@@ -3386,7 +4638,7 @@ export default function DodoStudio() {
             s.id === sessionId
               ? {
                   ...s,
-                  lastImageGenModel: activeModel,
+                  lastImageGenModel: actualShortModel,
                   lastImageGenPrompt: currentPrompt,
                 }
               : s
@@ -3456,7 +4708,12 @@ export default function DodoStudio() {
             protectedSSIM,
             iteration,
             maxIterations,
-            activeContract: sessions.find((s) => s.id === sessionId)?.activeContract ?? [],
+            activeContract: Array.from(
+              new Set([
+                ...(sessions.find((s) => s.id === sessionId)?.activeContract ?? []),
+                ...(hierarchyCtx?.contractRules ?? []),
+              ])
+            ),
           }),
           signal,
         });
@@ -3491,11 +4748,34 @@ export default function DodoStudio() {
         const verdict = reviewData.verdict;
         lastReview = verdict;
 
+        attemptHistory.push({
+          pass: passNum,
+          model: actualShortModel,
+          score: verdict.qualityNormalized,
+          issue: verdict.detectedIssue,
+          reason: verdict.reason,
+          userNote: userFeedbackNote,
+        });
+        if (!previousBestImageUrl || verdict.qualityNormalized >= previousBestScore) {
+          previousBestImageUrl = candidateUrl;
+          previousBestScore = verdict.qualityNormalized;
+        }
+
         updateChatMessage(sessionId, assistantMsgId, (m) => ({
           ...m,
+          generatedVersions: m.generatedVersions?.map((v) =>
+            v.pass === passNum
+              ? {
+                  ...v,
+                  score: verdict.qualityNormalized,
+                  issue: verdict.detectedIssue,
+                  reason: verdict.reason,
+                }
+              : v
+          ),
           review: {
-            iteration,
-            maxIterations,
+            iteration: passNum,
+            maxIterations: startingPass + maxIterations - 1,
             qualityNormalized: verdict.qualityNormalized,
             qualityLabel: verdict.qualityLabel,
             meetsRequestProb: verdict.meetsRequestProb,
@@ -3510,107 +4790,42 @@ export default function DodoStudio() {
           },
         }));
 
-        if (verdict.nextAction === 'accept') {
+        if (verdict.nextAction === 'accept' || iteration >= maxIterations) {
           upsertAgentTrace(
             sessionId,
             assistantMsgId,
             'QA Critic',
             'done',
-            `Accepted (${verdict.qualityNormalized}/100)`
+            verdict.nextAction === 'accept'
+              ? `Accepted (${verdict.qualityNormalized}/100)`
+              : `Pass ${passNum} ready (${verdict.qualityNormalized}/100) — review Like / Fix`
           );
           acceptedImageUrl = candidateUrl;
           break;
         }
 
-        if (verdict.nextAction === 'switch_manual_tool') {
-          const repairSkill = pickRepairSkill(verdict.detectedIssue, mode === 'image_edit');
-          lastHealedSkillName = repairSkill.name;
-          upsertAgentTrace(
-            sessionId,
-            assistantMsgId,
-            'Self-Heal',
-            'done',
-            `Applied "${repairSkill.name}", reverted drifted output`
-          );
-          upsertAgentTrace(
-            sessionId,
-            assistantMsgId,
-            'QA Critic',
-            'done',
-            'Reverted: manual non-destructive edit recommended'
-          );
-          if (mode === 'image_edit' && baselineImageUrl) {
-            commitProjectUpdate(
-              (p) => ({ ...p, currentImageDataUrl: baselineImageUrl }),
-              'Revert drifted generation',
-              'system',
-              baselineProj.id
-            );
-          }
-          updateChatMessage(sessionId, assistantMsgId, (m) => ({
-            ...m,
-            review: m.review ? { ...m.review, healedWithSkill: repairSkill.name } : undefined,
-            text: `${m.text ? `${m.text}\n\n` : ''}Reverted after QA review (${verdict.detectedIssue.replace(/_/g, ' ')}). Try a surgical segment color or relight adjustment in the canvas toolbar.`,
-          }));
-          break;
-        }
-
-        if (verdict.nextAction === 'ask_user' || iteration >= maxIterations) {
-          upsertAgentTrace(
-            sessionId,
-            assistantMsgId,
-            'QA Critic',
-            'done',
-            `Stopped at pass ${iteration} (${verdict.qualityNormalized}/100)`
-          );
-          acceptedImageUrl = candidateUrl;
-          break;
-        }
-
-        // Self-Heal retry loop anchored strictly to lockedGoal + model fallback on failure/mismatch
-        const repairSkill = pickRepairSkill(verdict.detectedIssue, mode === 'image_edit');
+        // Keep the EXACT same model on retry (never silently swap models and break character face likeness!)
+        // Only pass previousBestImageUrl + FULL attemptHistory context memory into the next edit pass!
+        const repairSkill = pickRepairSkill(verdict.detectedIssue, effectiveMode === 'image_edit');
         lastHealedSkillName = repairSkill.name;
-        const shouldSwitchModel =
-          verdict.detectedIssue === 'prompt_mismatch' ||
-          verdict.detectedIssue === 'artifacts_blur' ||
-          verdict.detectedIssue === 'identity_drift' ||
-          verdict.nextAction === 'revert_and_retry';
-        const fallbackModel = shouldSwitchModel
-          ? pickFallbackModel({ mode, attemptedModels })
-          : null;
-
-        if (fallbackModel) {
-          const prevShort = activeModel.split('/').pop() ?? activeModel;
-          const nextShort = fallbackModel.split('/').pop() ?? fallbackModel;
-          appendThoughtLine(
-            `Pass ${iteration} scored ${verdict.qualityNormalized}/100 (${verdict.detectedIssue.replace(/_/g, ' ')}). Switching ${prevShort} to ${nextShort} and refining prompt toward your locked goal.`
-          );
-          upsertAgentTrace(
-            sessionId,
-            assistantMsgId,
-            'Self-Heal',
-            'running',
-            `Skill "${repairSkill.name}" + switch ${prevShort} → ${nextShort}`
-          );
-          activeModel = fallbackModel;
-          attemptedModels.push(fallbackModel);
-        } else {
-          appendThoughtLine(
-            `Pass ${iteration} scored ${verdict.qualityNormalized}/100 (${verdict.detectedIssue.replace(/_/g, ' ')}). Retrying with "${repairSkill.name}" anchored to your locked goal.`
-          );
-          upsertAgentTrace(
-            sessionId,
-            assistantMsgId,
-            'Self-Heal',
-            'running',
-            `Repair skill: "${repairSkill.name}" (${verdict.detectedIssue.replace(/_/g, ' ')})`
-          );
-        }
+        appendThoughtLine(
+          `Pass ${passNum} scored ${verdict.qualityNormalized}/100 (${verdict.detectedIssue.replace(/_/g, ' ')}). Keeping model ${activeModel} and anchoring Pass ${passNum + 1} to the previous image + full pass history.`
+        );
+        upsertAgentTrace(
+          sessionId,
+          assistantMsgId,
+          'Self-Heal',
+          'running',
+          `Same model (${shortModel}) + anchored context retry`
+        );
 
         currentPrompt = buildGoalAnchoredRetryPrompt({
-          goalPrompt: lockedGoal,
+          goalPrompt: hierarchyCtx?.enrichedPrompt ?? lockedGoal,
           review: verdict,
           repairInstruction: repairSkill.instruction,
+          attemptHistory,
+          hasPreviousImageAnchor: Boolean(previousBestImageUrl),
+          userFeedbackNote,
         });
       }
 
@@ -3661,6 +4876,91 @@ export default function DodoStudio() {
     const trimmed = rawText.trim();
     const attached = [...pendingChatImages];
     if (!trimmed && attached.length === 0) return;
+
+    // Deterministic slash commands (World Model is exclusively invoked via /world in chat)
+    const slashMatch = trimmed.match(/^\/([a-z-]+)(?:\s+([\s\S]*))?$/i);
+    if (slashMatch) {
+      const cmd = slashMatch[1].toLowerCase();
+      const args = (slashMatch[2] ?? '').trim();
+      if (cmd === 'layers') {
+        void handleAiDecomposeLayers();
+        return;
+      }
+      if (cmd === 'new') {
+        handleNewProject();
+        return;
+      }
+      if (cmd === 'world') {
+        const ts = nextClientTs();
+        const userMsgId = `u_${ts}`;
+        const assistantMsgId = `a_${ts + 1}`;
+        const sessionId = activeSession.id;
+        setRightTab('chat');
+        setPromptValue('');
+        setPendingChatImages([]);
+
+        if (!args) {
+          const hasImg = activeProject.currentImageDataUrl.length > 0;
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.id === sessionId
+                ? {
+                    ...s,
+                    updatedAt: Date.now(),
+                    messages: [
+                      ...s.messages,
+                      { id: userMsgId, role: 'user', text: trimmed, timestamp: ts },
+                      {
+                        id: assistantMsgId,
+                        role: 'assistant',
+                        text: hasImg
+                          ? 'Usage: `/world <camera angle or POV description>`\n\nExample: `/world shocked spectators watching the fighters from stadium seats`'
+                          : 'Open or generate a scene image first, then run `/world <camera angle or POV description>` to anchor the environment and render parallel POVs.',
+                        timestamp: ts + 1,
+                      },
+                    ],
+                  }
+                : s
+            )
+          );
+          return;
+        }
+
+        const userMsg: StudioChatMessage = {
+          id: userMsgId,
+          role: 'user',
+          text: trimmed,
+          images: attached.length > 0 ? attached : undefined,
+          timestamp: ts,
+        };
+        const assistantMsg: StudioChatMessage = {
+          id: assistantMsgId,
+          role: 'assistant',
+          text: '',
+          thinking: '',
+          isStreaming: true,
+          startedAt: ts,
+          activeStepLabel: '1/4 Reasoning full world...',
+          agentTrace: [{ agent: 'World Model', status: 'running', summary: args.slice(0, 80) }],
+          timestamp: ts + 1,
+        };
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === sessionId
+              ? {
+                  ...s,
+                  projectId: activeProject.id,
+                  title: s.messages.length === 0 ? `World: ${args.slice(0, 26)}` : s.title,
+                  messages: [...s.messages, userMsg, assistantMsg],
+                  updatedAt: Date.now(),
+                }
+              : s
+          )
+        );
+        void handleBuildWorldModel(args, sessionId, assistantMsgId);
+        return;
+      }
+    }
 
     const effectiveText = trimmed || 'Analyze this attached image and suggest crisp editorial options.';
     const colorRule = validateSolidColorRule(effectiveText);
@@ -4653,7 +5953,9 @@ export default function DodoStudio() {
       );
       setActiveLayerId(baseLayerId);
       setSelectedSegmentIds([]);
+      setActiveSelection(null);
       setActiveTool('select');
+      setCompareMode(false);
       setGenerationMode('image_edit');
       showNotice('Applied image to canvas (previous kept in Undo).');
       void runAutoSegmentForImage(imageUrl, targetProjectId);
@@ -5054,9 +6356,138 @@ export default function DodoStudio() {
     URL.revokeObjectURL(url);
   };
 
+  const handleSetChatVersionFeedback = useCallback(
+    (msgId: string, pass: number, feedback: 'liked' | 'disliked') => {
+      updateChatMessage(activeSession.id, msgId, (m) => ({
+        ...m,
+        generatedVersions: m.generatedVersions?.map((v) =>
+          v.pass === pass ? { ...v, userFeedback: feedback } : v
+        ),
+      }));
+      showNotice(
+        feedback === 'liked'
+          ? `Liked Pass ${pass}. It will be preserved as your identity anchor.`
+          : `Marked Pass ${pass} for fix.`
+      );
+    },
+    [activeSession.id, showNotice, updateChatMessage]
+  );
+
+  const handleRetryGeneratedVersion = useCallback(
+    async (msgId: string, version: ChatGeneratedVersion, userNote: string) => {
+      if (abortRef.current) handleStopRunning();
+      const targetMsg = activeSession.messages.find((m) => m.id === msgId);
+      if (!targetMsg) return;
+
+      const controller = new AbortController();
+      abortRef.current = controller;
+      activeRunMsgIdRef.current = { sessionId: activeSession.id, msgId };
+      setIsChatRunning(true);
+      setRunningLabel(`Refining Pass ${version.pass} with context…`);
+
+      const priorVersions = targetMsg.generatedVersions ?? [version];
+      const nextPass = Math.max(...priorVersions.map((v) => v.pass), 1) + 1;
+      const attemptHistory: RetryAttemptMemory[] = priorVersions.map((v) => ({
+        pass: v.pass,
+        model: v.model,
+        score: v.score,
+        issue: v.issue,
+        reason: v.reason,
+        userNote: v.userFeedback === 'liked' ? 'User liked this likeness/face' : v.userNote,
+      }));
+      const lockedGoal = activeSession.lockedGoalPrompt || targetMsg.imageGenPrompt || version.prompt;
+      const cleanNote =
+        userNote.trim() ||
+        'Keep the exact same character identity and face likeness from the previous image; refine quality and details.';
+      const anchoredPrompt = buildGoalAnchoredRetryPrompt({
+        goalPrompt: lockedGoal,
+        review: null,
+        attemptHistory,
+        hasPreviousImageAnchor: true,
+        userFeedbackNote: cleanNote,
+      });
+
+      const rawVersionModel = (version.model || '').replace(/\s*\(fallback\)\s*$/i, '').trim();
+      const lockedEditModel: ImageEditModelId | null =
+        rawVersionModel === 'codex/image-gen' ||
+        rawVersionModel === 'agy/nano-banana' ||
+        rawVersionModel === 'google/nano-banana-2.1/edit' ||
+        rawVersionModel === 'openai/gpt-image-2/edit'
+          ? (rawVersionModel as ImageEditModelId)
+          : rawVersionModel === 'google/nano-banana-2.1'
+          ? 'google/nano-banana-2.1/edit'
+          : rawVersionModel === 'openai/gpt-image-2'
+          ? 'openai/gpt-image-2/edit'
+          : null;
+      const chosenEditModel: ImageEditModelId =
+        lockedEditModel ??
+        (chatModelChoice !== 'auto' &&
+        (chatModelChoice.endsWith('/edit') ||
+          chatModelChoice === 'codex/image-gen' ||
+          chatModelChoice === 'agy/nano-banana')
+          ? (chatModelChoice as ImageEditModelId)
+          : imageEditModel);
+
+      updateChatMessage(activeSession.id, msgId, (m) => ({
+        ...m,
+        isStreaming: true,
+        startedAt: Date.now(),
+        finishedAt: undefined,
+        activeStepLabel: `Generating Pass ${nextPass} (anchored to P${version.pass})…`,
+        generatedVersions: m.generatedVersions?.map((v) =>
+          v.pass === version.pass ? { ...v, userFeedback: 'disliked', userNote: cleanNote } : v
+        ),
+      }));
+
+      try {
+        await executeGenerationWithQaLoop({
+          sessionId: activeSession.id,
+          assistantMsgId: msgId,
+          prompt: anchoredPrompt,
+          goalPrompt: lockedGoal,
+          mode: 'image_edit',
+          model: chosenEditModel,
+          referenceUrls: activeProject.referenceSlots.map((r) => r.dataUrl).slice(0, 3),
+          signal: controller.signal,
+          maxPasses: 1,
+          anchorImageUrl: version.imageUrl,
+          priorAttempts: attemptHistory,
+          startingPass: nextPass,
+          userFeedbackNote: cleanNote,
+        });
+      } finally {
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+          activeRunMsgIdRef.current = null;
+          setIsChatRunning(false);
+          setRunningLabel(null);
+        }
+      }
+    },
+    [
+      activeProject.referenceSlots,
+      activeSession,
+      chatModelChoice,
+      executeGenerationWithQaLoop,
+      handleStopRunning,
+      imageEditModel,
+      updateChatMessage,
+    ]
+  );
+
+  const activeProjectSessions = useMemo(
+    () =>
+      sessions.filter(
+        (s) =>
+          s.id === activeSession.id ||
+          s.projectId === activeProject.id ||
+          (!s.projectId && projects.length <= 1)
+      ),
+    [activeProject.id, activeSession.id, projects.length, sessions]
+  );
+
   const RIGHT_TABS: Array<{ id: RightPanelTab; label: string }> = [
     { id: 'chat', label: 'Chat' },
-    { id: 'world', label: 'World Model' },
     { id: 'segments', label: 'Segments' },
     { id: 'layers', label: 'Layers & Masks' },
     { id: 'adjust', label: 'Color & Looks' },
@@ -5065,7 +6496,8 @@ export default function DodoStudio() {
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-white text-[#111111]">
-      <TopBar
+      <div style={{ zoom: uiScale }} className="shrink-0">
+        <TopBar
         projects={projects}
         activeProject={activeProject}
         onSelectProject={handleSelectProject}
@@ -5097,9 +6529,12 @@ export default function DodoStudio() {
         onToggleInspector={() => setInspectorOpen((v) => !v)}
         inspectorOpen={inspectorOpen}
       />
+      </div>
 
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
-        <ToolRail activeTool={activeTool} onSelectTool={setActiveTool} />
+        <div style={{ zoom: uiScale }} className="flex shrink-0">
+          <ToolRail activeTool={activeTool} onSelectTool={setActiveTool} />
+        </div>
 
         <StudioCanvas
           originalImageUrl={activeProject.originalImageDataUrl}
@@ -5124,8 +6559,14 @@ export default function DodoStudio() {
           imageEditModel={imageEditModel}
           imageGenAvailability={imageGenAvailability}
           onGenerationModeChange={setGenerationMode}
-          onTextToImageModelChange={setTextToImageModel}
-          onImageEditModelChange={setImageEditModel}
+          onTextToImageModelChange={(m) => {
+            setTextToImageModel(m);
+            setChatModelChoice(m);
+          }}
+          onImageEditModelChange={(m) => {
+            setImageEditModel(m);
+            setChatModelChoice(m);
+          }}
           onSelectSegment={(id) => {
             setGenerationMode('image_edit');
             handleSelectSegment(id, multiSelectMode);
@@ -5185,6 +6626,7 @@ export default function DodoStudio() {
             setActiveTool('select');
           }}
           onSmartCrop={() => void handleSmartCrop()}
+          onDropChatImage={handleUseChatImageOnCanvas}
           aspectRatio={activeProject.aspectRatio}
         />
 
@@ -5198,12 +6640,49 @@ export default function DodoStudio() {
         )}
         <aside
           aria-label="Studio inspector"
+          data-testid="studio-inspector-panel"
+          style={{ '--inspector-w': `${Math.round(inspectorWidth / uiScale)}px`, zoom: uiScale } as React.CSSProperties}
           className={`${
             inspectorOpen ? 'fixed right-0 top-[52px] bottom-0 z-40 flex w-full max-w-[360px] shadow-xl' : 'hidden'
-          } md:static md:z-auto md:flex md:shadow-none shrink-0 flex-col border-l border-[#E5E5E7] bg-white transition-[width] duration-150 ${
-            rightTab === 'chat' ? 'md:w-[360px]' : 'md:w-[320px]'
+          } md:relative md:top-auto md:bottom-auto md:right-auto md:z-auto md:flex md:shadow-none md:w-[var(--inspector-w)] md:max-w-none shrink-0 flex-col border-l border-[#E5E5E7] bg-white ${
+            isResizingInspector ? '' : 'transition-[width] duration-150'
           }`}
         >
+          {/* Draggable resize handle on left edge (desktop) */}
+          <div
+            role="separator"
+            tabIndex={0}
+            aria-orientation="vertical"
+            aria-label="Resize chat and inspector panel"
+            aria-valuemin={MIN_INSPECTOR_WIDTH}
+            aria-valuemax={820}
+            aria-valuenow={inspectorWidth}
+            data-testid="inspector-resize-handle"
+            title="Drag to resize panel (double-click to reset)"
+            onPointerDown={handleInspectorResizeStart}
+            onDoubleClick={() => persistInspectorWidth(DEFAULT_INSPECTOR_WIDTH)}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowLeft') {
+                e.preventDefault();
+                persistInspectorWidth(inspectorWidthRef.current + 24);
+              } else if (e.key === 'ArrowRight') {
+                e.preventDefault();
+                persistInspectorWidth(inspectorWidthRef.current - 24);
+              } else if (e.key === 'Home') {
+                e.preventDefault();
+                persistInspectorWidth(DEFAULT_INSPECTOR_WIDTH);
+              }
+            }}
+            className="group absolute bottom-0 top-0 -left-[5px] z-30 hidden w-[10px] cursor-col-resize touch-none select-none md:flex md:items-center md:justify-center focus:outline-none"
+          >
+            <span
+              className={`h-full w-[2px] rounded-full transition-colors ${
+                isResizingInspector
+                  ? 'bg-[#111111]'
+                  : 'bg-transparent group-hover:bg-[#A1A1AA] group-focus-visible:bg-[#111111]'
+              }`}
+            />
+          </div>
           <div className="flex h-12 shrink-0 items-center justify-around border-b border-[#E5E5E7] bg-[#FAFAFB] px-2">
             {RIGHT_TABS.map((tab) => {
               const active = rightTab === tab.id;
@@ -5337,7 +6816,7 @@ export default function DodoStudio() {
           <div className="min-h-0 flex-1 overflow-hidden">
             {rightTab === 'chat' && (
               <StudioChatPanel
-                sessions={sessions}
+                sessions={activeProjectSessions}
                 activeSession={activeSession}
                 pendingImages={pendingChatImages}
                 isRunning={isChatRunning || isBusy}
@@ -5349,6 +6828,7 @@ export default function DodoStudio() {
                 llmProviderAvailability={llmProviderAvailability}
                 imageGenAvailability={imageGenAvailability}
                 hasCanvasImage={activeProject.currentImageDataUrl.length > 0}
+                currentCanvasImageUrl={activeProject.currentImageDataUrl}
                 customRules={customRules}
                 onChangeChatModel={setChatModelChoice}
                 onChangeLlmProvider={handleChangeLlmProvider}
@@ -5371,21 +6851,14 @@ export default function DodoStudio() {
                 }
                 onUseImageOnCanvas={handleUseChatImageOnCanvas}
                 onAddArtifactToCanvas={handleAddArtifactToCanvas}
+                onRefineWorldShot={(shotId, worldId) => void handleRefineWorldShot(shotId, worldId)}
+                onVersionFeedback={handleSetChatVersionFeedback}
+                onRetryGeneratedVersion={(msgId, ver, note) =>
+                  void handleRetryGeneratedVersion(msgId, ver, note)
+                }
+                isBuildingWorld={isBuildingWorld}
                 onStopRunning={handleStopRunning}
                 onRevertLastEdit={handleUndo}
-              />
-            )}
-
-            {rightTab === 'world' && (
-              <WorldModelPanel
-                world={worldModel}
-                hasImage={activeProject.currentImageDataUrl.length > 0}
-                isRunning={isBuildingWorld}
-                statusLabel={worldStatus}
-                errorMessage={worldError}
-                onBuildWorld={(p) => void handleBuildWorldModel(p)}
-                onUseShotOnCanvas={handleUseChatImageOnCanvas}
-                onRefineShot={(id) => void handleRefineWorldShot(id)}
               />
             )}
 
@@ -5437,7 +6910,8 @@ export default function DodoStudio() {
                 }}
                 onRevertSegmentCommit={(segId, commitId) => void handleRevertSegmentCommit(segId, commitId)}
                 onRunNeuralSam={handleRunPrecisionMask}
-                onPrecisionMaskSegment={(segId) => void handlePrecisionMaskSegment(segId)}
+                onPrecisionMaskSegment={(segId) => void handleMaskSelectedSegment(segId)}
+                onMaskWholePerson={() => void handleMaskWholePerson()}
                 segmentEngine={segmentEngine}
                 isSamLoading={isSamLoading}
                 samStatus={samStatus}
@@ -5655,6 +7129,8 @@ export default function DodoStudio() {
         onChangeMaskDisplayMode={setMaskDisplayMode}
         showLabels={showSegmentLabels}
         onToggleShowLabels={() => setShowSegmentLabels((v) => !v)}
+        uiScale={uiScale}
+        onChangeUiScale={handleChangeUiScale}
         onOpenTrackpadGuide={() => setTrackpadGuideOpen(true)}
       />
 

@@ -121,6 +121,16 @@ export function AutoRouteIcon({ className = 'h-4 w-4' }: { className?: string })
   );
 }
 
+/** Antigravity (AGY CLI) geometric triangle-spark mark */
+export function AgyIcon({ className = 'h-4 w-4' }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" className={className} fill="none" aria-hidden="true">
+      <path d="M12 3.2L20 19.6h-3.6L12 10.1 7.6 19.6H4L12 3.2Z" fill="currentColor" />
+      <circle cx="12" cy="16.8" r="2.2" fill="#3186FF" />
+    </svg>
+  );
+}
+
 export function ClayModelBadge({
   iconKey,
   size = 'sm',
@@ -148,6 +158,10 @@ export function ClayModelBadge({
       <FluxIcon className={`${glyphCls} text-[#111111]`} />
     ) : iconKey === 'aperture' ? (
       <BflIcon className={`${glyphCls} text-[#111111]`} />
+    ) : iconKey === 'codex' ? (
+      <CodexIcon className={`${glyphCls} text-[#111111]`} />
+    ) : iconKey === 'agy' ? (
+      <AgyIcon className={`${glyphCls} text-[#111111]`} />
     ) : (
       <AutoRouteIcon className={`${glyphCls} text-[#111111]`} />
     );
@@ -359,13 +373,6 @@ export function ClayTabGlyph({
           <circle cx="9.2" cy="10.6" r="1.05" fill={stroke} />
           <circle cx="12.2" cy="10.6" r="1.05" fill={stroke} />
           <circle cx="15.2" cy="10.6" r="1.05" fill={stroke} />
-        </>
-      )}
-      {tab === 'world' && (
-        <>
-          <circle cx="12" cy="12" r="7.5" fill={fill} stroke={stroke} strokeWidth="1.65" />
-          <ellipse cx="12" cy="12" rx="3.2" ry="7.5" stroke={stroke} strokeWidth="1.4" />
-          <path d="M5 10h14M5 14h14" stroke={stroke} strokeWidth="1.35" strokeLinecap="round" />
         </>
       )}
       {tab === 'segments' && (
